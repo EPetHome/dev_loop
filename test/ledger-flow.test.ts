@@ -351,6 +351,37 @@ test("N6 · 开发提问与窗口忙闲投影", async t => {
   });
 });
 
+for (const reused of [false, true]) test(`N6 A7 返修 · 忙窗答复后${reused ? "原样交付" : "交付新提交"}，空闲后答复送达一次再复测`, async t => {
+  const f = fixture(t), x = await open(f), followup = "保留旧入口，默认值不变。";
+  change(x); const first = await deliver(f, x);
+  await f.call(["提问", "旧入口和默认值怎么处理？"], x.worktree, {LOOP_TASK_DIR: x.dir, LOOP_ROLE: "development"});
+  const reply = await f.call(["答复", x.executionId, "--话", followup]);
+  assert.equal(reply.status.state, "working");
+  const book = new Ledger(x.dir), answer = book.last("答复")!, owner = stat(book).window!.owner!;
+  const messages = () => inbox(x).filter(r => r.content === "本人答复：" + followup);
+  if (!reused) change(x, "second delivery before the reply turn\n");
+  const next = await deliver(f, x);
+  assert.equal(next.reused, reused); assert.equal(next.commit === first.commit, reused);
+  assert(stat(new Ledger(x.dir)).busy);
+  assert.deepEqual(messages(), [], "忙时不应插入一轮答复");
+
+  await control(x, {type: "settle"});
+  const sent = (l: Ledger) => l.rows.filter(r => r.type === "送达" && r.sent?.includes(answer.n));
+  const delivered = await f.pump(x.dir, l => sent(l).length > 0 && stat(l).busy || !!l.last("复测"));
+  assert.deepEqual(messages().map(r => [r.pid, r.triggerTurn]), [[owner.pid, true]], "交付不能吞掉尚未进窗的答复");
+  assert.equal(delivered.last("复测"), undefined, "答复轮不能被复测抢先");
+  assert(stat(delivered).todo.some(r => r.n === answer.n), "忙窗收到答复不等于该轮已经处理完");
+
+  await control(x, {type: "settle", text: "已读答复，无需再改或再交付。"});
+  const done = await f.pump(x.dir, l => l.last("完成")?.sha === next.commit || !!stat(l).wait);
+  assert.equal(done.last("完成")?.sha, next.commit);
+  assert.deepEqual(stat(done).todo, []);
+  assert.equal(messages().length, 1);
+  assert.equal(sent(done).length, 1);
+  assert(!done.rows.some(r => r.wait || r.type === "等本人" || r.rule === 1));
+  assert.deepEqual((await status(f, x)).loop.facts.stops, []);
+});
+
 test("N5 A5 · flow 自动合入和释放后同窗补部署，重复原话和 tick 无副作用", async t => {
   const flow = ["开发评审", "测试", "合入"], f = fixture(t, {card: {flow}, config: {deploy: {cmd: "deploy.sh", check: "check.sh", rollback: "rollback.sh"}}});
   const attempts = join(f.base, "deploy-attempts");

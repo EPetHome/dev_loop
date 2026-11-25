@@ -45,17 +45,20 @@ export function state(l:Ledger, evaluate=true) {
   const windowLive=windowEvent?.status!=="断" && alive(window?.owner), busy=windowLive && windowEvent?.status==="忙";
   const settled=lastSettled(rows), suspended=windowSuspended(rows,settled);
   const accepted=acceptanceOf(rows,commit), receipt=rows.findLast(r=>r.type==="收货" && r.sha===commit && r.result==="成功" && r.value?.reused);
-  const question=waiting(rows,r=>r.type==="疑问" && r.n>(merged?.n || 0));
-  const questionReady=question && !busy && !suspended && question.n>Math.max(last,receipt?.n || 0);
+  const lastReceipt=Math.max(last,receipt?.n || 0), question=waiting(rows,r=>r.type==="疑问" && r.n>(merged?.n || 0));
+  const questionReady=question && !busy && !suspended && question.n>lastReceipt;
   const waitRow=waiting(rows,r=>{
     if (r.type==="疑问") return questionReady && r===question;
     if (r.type==="等本人" && r.wait==="需求疑问" && !r.step && r.ref!==undefined) return questionReady && r.ref===question.n;
     return r.wait && (!merged || r.n>merged.n && r.type!=="发回" && (!r.step || ["部署","推送","释放","退回"].includes(r.step)));
   });
   const wait=waitRow?.type==="疑问" ? {...waitRow,wait:"需求疑问" as const} : waitRow;
-  const todo=rows.filter(r=>r.todo && (!merged || r.type==="答复" && r.n>merged.n)
-    && r.n>Math.max(last,accepted?.n || 0) && !(r.type==="答复" && r.n<(receipt?.n || 0))),
-    sent=rows.filter(r=>r.type==="送达" && r.ref===window?.n), sentIds=new Set(sent.flatMap(r=>r.sent || []));
+  const deliveries=rows.filter(r=>r.type==="送达"), sent=deliveries.filter(r=>r.ref===window?.n), sentIds=new Set(sent.flatMap(r=>r.sent || []));
+  // 收货不能吞掉仍未进窗或尚未处理的答复；只认送达后同一窗口的正常停下。
+  const answerHandled=(id:number)=>deliveries.some(d=>d.sent?.includes(id) && rows.some(r=>
+    r.n>d.n && r.type==="窗口" && r.ref===d.ref && r.status==="闲" && r.ending==="stop"));
+  const todo=rows.filter(r=>r.todo && (!merged || r.type==="答复" && r.n>merged.n) && r.n>(accepted?.n || 0)
+    && (r.type==="答复" ? r.n>lastReceipt || !answerHandled(r.n) : r.n>last));
   const undelivered=todo.filter(r=>!sentIds.has(r.n)), starts=pendingStarts(l);
   const running=starts.find(r=>r.step!=="收货" && (r.step==="合入" && r.intent || alive(r.owner)));
   const finishFrom=complete || merged;
