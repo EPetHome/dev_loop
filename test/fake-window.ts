@@ -26,7 +26,9 @@ export function fakeWindow() {
     const rows=jsonLines<any>(join(dir,"window-control.jsonl"));
     for (const x of rows.slice(read)) if (x.pid===process.pid) {
       if (x.type==="turn") {idle=false;emit("agent_start");}
-      if (x.type==="input") {emit("input",{source:x.source || "interactive",text:x.text});idle=false;emit("agent_start");}
+      if (x.type==="input" && emit("input",{source:x.source || "interactive",text:x.text})?.action!=="handled") {
+        idle=false;emit("agent_start");
+      }
       if (x.type==="pre-retry") emit("agent_end");
       if (x.type==="settle") {assistant={role:"assistant",content:[{type:"text",text:x.text || "已完成"}],stopReason:x.reason || "stop",errorMessage:x.error};percent=x.percent ?? null;idle=true;emit("agent_settled",{aborted:!!x.aborted});}
       if (x.type==="close") {emit("session_shutdown");process.exit(0);}

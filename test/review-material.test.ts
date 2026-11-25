@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node
 import { fixture, write, sq, MUST, PASS, ROOT, deliver, settle, statusOf } from "./helpers.ts";
 import { checksOf, Ledger } from "../src/core/store.ts";
 import { git } from "../src/infra/git.ts";
-import { parseReview } from "../src/core/review-parse.ts";
+import { originalReview, parseReview } from "../src/core/review-parse.ts";
 
 test("R1 A5：必修模板与解析器约定的触发标签和路径行号一致", () => {
   const rules = readFileSync(join(ROOT,"src/core/review-prompt.md"),"utf8");
@@ -17,6 +17,18 @@ test("R1 A5：必修模板与解析器约定的触发标签和路径行号一致
   const example = [...format[2].matchAll(/`([^`]+)`/g)].map(m=>m[1].replace(/相对路径:行(?:或起-止)?/,"src/app.ts:12-18"));
   const parsed = parseReview("## 结论：需返修\n## 必修\n1. " + example.join("\n   ") + "\n## 小问题\n无\n");
   assert.ok(parsed.ok); assert.deepEqual(parsed.review.mustFix,[example.join(" ")]);
+});
+
+test("N5 · 重排只从同一必修补类别，不能改写原稿或覆盖不合格类别", () => {
+  const relabeled = MUST.replace("   触发：", "   类别：②\n   触发：");
+  assert.equal(parseReview(MUST, 2).ok, false);
+  assert.equal(originalReview(MUST, 2, relabeled)?.mustFix.length, 1);
+  const missing = originalReview(MUST, 2, relabeled.replace("返回错误结果", "换了一条问题"));
+  assert.deepEqual(missing?.mustFix, []);
+  assert(missing?.minor.includes(MUST.split("## 必修\n")[1].split("\n## 小问题")[0]));
+  const invalid = originalReview(relabeled.replace("类别：②", "类别：其他"), 2, relabeled);
+  assert.deepEqual(invalid?.mustFix, []);
+  assert.match(invalid?.minor || "", /类别：其他/);
 });
 
 const projectRules = (input: string) => input.split("## 项目评审规则\n\n")[1]?.split("\n\n## 本轮改动")[0];

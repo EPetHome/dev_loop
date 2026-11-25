@@ -8,6 +8,7 @@ import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { fixture, until, write, sq, MUST, PASS, getJson, ROOT, NODE, writeFixtureScript } from "./helpers.ts";
 import { Ledger, locked, PHASES, type Task } from "../src/core/store.ts";
+import { alive } from "../src/infra/exec.ts";
 import { jsonLines } from "../src/infra/files.ts";
 import { gitText } from "../src/infra/git.ts";
 import { state } from "../src/core/state.ts";
@@ -59,7 +60,10 @@ cp.spawnSync=function(cmd,args,...rest){
   change(x,"recovered after kill\n");await assert.rejects(deliver(f,x),{signal:"SIGKILL"});
   process.kill(original.owner!.pid,"SIGKILL");
   l=await bump(l=>stat(l).busy && stat(l).window?.n!==original.n);assert.equal(stat(l).window?.file,original.file);assert.match(inbox(x).at(-1)!.content,/按开发卡开发/);
-  assert.match(inbox(x).at(-1)!.content,/单独说「合入」由 dev-loop 处理；开发方不要运行合入命令，也不要让本人去终端执行/);
+  const opening=inbox(x).at(-1)!.content;
+  assert.match(opening,/窗口原话由 dev-loop 处理；开发方不要运行合入、部署、推送命令，也不要让本人去终端执行/);
+  for (const words of ["合入","部署","合入、部署","合入并部署","合入部署","合入和部署","推送","合入、推送","合入并推送"])
+    assert(opening.includes("`"+words+"`"),words);
   await control(x,{type:"settle"});l=await bump(l=>stat(l).done);
   for(const step of ["准备","开窗口","收货","复测","评审","合入"]) assert(l.rows.some(r=>r.type===step && r.kind==="重试"),step);
   for(const type of ["准备好","提交","复测","评审","完成","合入"]) assert.equal(l.rows.filter(r=>r.type===type && !r.kind).length,1,type);
@@ -252,6 +256,121 @@ fs.appendFileSync=(path,data,...opts)=>{
   assert.equal(mergeNotices(x).length,1);
 });
 
+test("N5 A5 · flow 自动合入和释放后同窗补部署，重复原话和 tick 无副作用", async t => {
+  const flow = ["开发评审", "测试", "合入"], f = fixture(t, {card: {flow}, config: {deploy: {cmd: "deploy.sh", check: "check.sh", rollback: "rollback.sh"}}});
+  const attempts = join(f.base, "deploy-attempts");
+  writeFixtureScript(join(f.repo, "deploy.sh"), "sh", `printf '%s\\n' "$LOOP_DEPLOY_COMMIT" >> ${sq(attempts)}\n`);
+  for (const file of ["check", "rollback"]) writeFixtureScript(join(f.repo, file + ".sh"), "sh", "exit 0\n");
+  f.git("add", "."); f.git("commit", "-m", "deployment doubles");
+  f.env.TEST_WINDOW_UI = "yes";
+  const x = await open(f), owner = stat(new Ledger(x.dir)).window!.owner!;
+  change(x); const {commit} = await deliver(f, x); await control(x, {type: "settle"});
+  const done = await f.pump(x.dir, l => !!l.last("释放"));
+  assert.equal(done.last("合入")?.result, "成功");
+  assert.equal(done.last("释放")?.value.released, true);
+  assert(!existsSync(x.worktree), "卡上授权的释放不等关窗");
+  await until(x.dir, () => mergeNotices(x), rows => rows.some(r => r.content.includes(done.last("合入")!.value.devAfter)));
+  assert(alive(owner), "同一个窗口仍能追加部署");
+  await control(x, {type: "input", text: "合入、部署"});
+  const deployed = await f.pump(x.dir, l => !!l.last("部署"));
+  assert.equal(deployed.last("部署")!.result, "成功");
+  await until(x.dir, () => mergeNotices(x), rows => rows.some(r => r.content === `已部署：${commit}`));
+  await until(x.dir, () => titleOf(x, owner.pid), title => title.startsWith("【已部署】"));
+  await control(x, {type: "input", text: "合入、部署"});
+  for (let n = 0; n < 2; n++) assert.deepEqual((await f.call(["tick", "--all"])).errors, []);
+  const after = new Ledger(x.dir);
+  for (const type of ["合入", "释放", "部署", "部署意图"]) assert.equal(after.rows.filter(r => r.type === type).length, 1, type);
+  assert.equal(stat(after).window?.owner?.pid, owner.pid);
+  assert.deepEqual(mergeNotices(x).map(n => [n.pid, n.triggerTurn]), [[owner.pid, false], [owner.pid, false]]);
+  assert.equal(readFileSync(attempts, "utf8"), commit + "\n");
+});
+
+for (const dirty of [false, true]) test(`N5 ${dirty ? "A8 · 关窗后保留脏工作区，查询列出文件" : "A7 · 关窗才释放干净工作区，保留分支与账本"}`, async t => {
+  const f = fixture(t); f.env.TEST_WINDOW_UI = "yes";
+  const x = await open(f), owner = stat(new Ledger(x.dir)).window!.owner!;
+  change(x); const {commit} = await deliver(f, x); await control(x, {type: "settle"});
+  const done = await f.pump(x.dir, l => !!l.last("完成"));
+  const completed = getJson(join(x.dir, "status.json"));
+  assert.equal(completed.state, "completed");
+  const path = "src/未提交文件.txt";
+  if (dirty) write(join(x.worktree, path), "must not delete\n");
+  await control(x, {type: "input", text: "合入"});
+  const merged = await f.pump(x.dir, l => l.last("合入")?.result === "成功");
+  if (stat(merged).busy) await control(x, {type: "settle"});
+  await until(x.dir, () => mergeNotices(x), rows => rows.some(r => r.content.includes(merged.last("合入")!.value.devAfter)));
+  for (let n = 0; n < 2; n++) assert.deepEqual((await f.call(["tick", "--all"])).errors, []);
+  assert(existsSync(x.worktree)); assert.equal(new Ledger(x.dir).last("释放"), undefined);
+  await control(x, {type: "close"}); await until(x.dir, () => alive(owner), live => !live);
+  const tick = await f.call(["tick", "--all"]);
+  assert.deepEqual(tick.errors, []);
+  assert(tick.decisions.some((r: {action: string}) => r.action === "启动释放"), "关窗后的首次检查应启动释放工具");
+  const released = await until(x.dir, () => new Ledger(x.dir).last("释放"), row => !!row);
+  assert.equal(released?.check?.result, dirty ? "保留" : "已释放");
+  assert.equal(existsSync(x.worktree), dirty);
+  assert.equal(f.git("worktree", "list", "--porcelain").includes(`worktree ${x.worktree}\n`), dirty);
+  assert.equal(f.git("rev-parse", x.branch), commit);
+  const l = new Ledger(x.dir);
+  assert.deepEqual(l.last("完成"), done.last("完成"));
+  assert.deepEqual(l.last("合入"), merged.last("合入"));
+  assert(l.last("评审")!.check!.evidence.every(existsSync));
+  const query = await status(f, x);
+  assert.equal(query.loop.released, !dirty);
+  assert.deepEqual(query.ledger.retainedFiles, dirty ? [path] : []);
+  if (dirty) assert.equal(readFileSync(join(x.worktree, path), "utf8"), "must not delete\n");
+});
+
+test("N5 A4/A7 · 只登记 cmd 时不部署，关窗后也不释放未完成收尾的卡", async t => {
+  const f = fixture(t, {config: {deploy: {cmd: "deploy.sh"}}});
+  f.env.TEST_WINDOW_UI = "yes";
+  const x = await open(f), owner = stat(new Ledger(x.dir)).window!.owner!;
+  change(x); await deliver(f, x); await control(x, {type: "settle"});
+  await f.pump(x.dir, l => !!l.last("完成"));
+  await control(x, {type: "input", text: "部署"});
+  const merged = await f.pump(x.dir, l => !!l.last("没部署"));
+  assert.equal(merged.last("合入")?.result, "成功");
+  assert.equal(merged.last("部署"), undefined);
+  await control(x, {type: "close"}); await until(x.dir, () => alive(owner), live => !live);
+  for (let n = 0; n < 2; n++) assert.deepEqual((await f.call(["tick", "--all"])).errors, []);
+  assert.equal(new Ledger(x.dir).last("释放"), undefined);
+  assert(existsSync(x.worktree));
+});
+
+test("N5 A9 · 首轮无类别仍必修；次轮混合分类仅退回两条；全降级即通过", async t => {
+  const items = [
+    "1. 位置：src/app.txt:1\n   触发：触发原必修\n   类别：①\n   问题：原必修仍没修好",
+    "2. 位置：src/app.txt:2\n   触发：走验收主路径\n   类别：③\n   问题：首轮漏看此主路径",
+    "3. 位置：src/app.txt:3\n   触发：模拟外部故障\n   类别：其他\n   问题：错误类别原文",
+    "4. 位置：src/app.txt:4\n   触发：模拟另一外部故障\n   问题：缺类别原文"
+  ];
+  const review = (entries: string[]) => `## 结论：需返修\n## 必修\n${entries.join("\n\n")}\n## 小问题\n- 本就不是必修`;
+  const f = fixture(t, {reviewer: `case "$1" in
+1) printf %s ${sq(MUST)};;
+2) printf %s ${sq(review(items))};;
+*) printf %s ${sq(review(items.slice(2)))};;
+esac`});
+  const x = await open(f);
+  const deliverRound = async (i: number) => {
+    change(x, `review round ${i}\n`); await deliver(f, x); await control(x, {type: "settle"});
+    return f.pump(x.dir, l => i === 3 ? !!l.last("完成") : stat(l).returned("评审").length === i && stat(l).busy);
+  };
+  const first = await deliverRound(1);
+  assert.equal(first.last("评审")?.result, "必修");
+  assert.equal(first.last("评审")?.check?.evidence.filter(file => file.includes("-重排原文")).length, 0);
+  const second = await deliverRound(2), check = second.last("评审")!, returned = second.last("发回")!;
+  assert.equal(check.check!.evidence.filter(file => file.includes("-重排原文")).length, 1);
+  assert.equal(stat(second).returned("评审").length - stat(first).returned("评审").length, 1);
+  const retained = items.slice(0, 2).map(item => item.slice(3).split("\n").map(line => line.trim()).join(" "));
+  assert.deepEqual(returned.value.items, retained);
+  assert.equal(returned.todo, "评审必修：\n" + retained.join("\n"));
+  const minor = readFileSync(join(x.dir, "summary.md"), "utf8").split("## 小问题\n")[1];
+  for (const original of items.slice(2)) assert(minor.includes(original), original);
+  assert(!minor.includes(items[0]) && !minor.includes(items[1]));
+  const passed = await deliverRound(3);
+  assert.equal(passed.last("评审")?.check?.result, "通过");
+  assert.equal(stat(passed).returned("评审").length, 2);
+  assert.deepEqual(passed.last("评审")?.value.items, []);
+});
+
 test("A8 · 冲突清单发回，合入 dev 后起点前移、他人文件不进 diff，重新检查再合入",async t=>{
   const f=fixture(t,{card:{flow:["开发评审","测试","合入"]}}), x=await open(f);
   change(x,"开发方版本\n");await deliver(f,x);await control(x,{type:"settle"});
@@ -268,7 +387,7 @@ test("A8 · 冲突清单发回，合入 dev 后起点前移、他人文件不进
 });
 
 test("A9 · 四轮后只等一次、显示收敛与四选项；加两轮后按新交付再评审",async t=>{
-  const f=fixture(t,{reviewer:`printf %s ${sq(MUST)}`}),x=await open(f);
+  const f=fixture(t,{reviewer:`if [ "$1" = 1 ]; then printf %s ${sq(MUST)}; else printf %s ${sq(MUST.replace("   触发：", "   类别：①\n   触发："))}; fi`}),x=await open(f);
   for(let i=1;i<=4;i++) {
     change(x,`fix ${i}\n`);await deliver(f,x);await control(x,{type:"settle"});
     await f.pump(x.dir,l=>stat(l).returned("评审").length===i && (i===4 || stat(l).busy));

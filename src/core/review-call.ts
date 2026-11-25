@@ -83,10 +83,10 @@ export async function executeStaticReview(t:Task,sha:string,round:number,attempt
   atomicWrite(join(t.dir,`review-input-r${round}.md`),input); // 旧复盘入口按轮次读取输入。
   const result=await call(save(`review-input-r${round}-a${attempt}.md`,input));
   if (result.code || result.killed || result.overflow) return {error:result.overflow || result.output || "评审调用失败或超时",evidence};
-  const parsed=parseReview(result.stdout); if (parsed.ok===true) return {review:parsed.review,evidence};
-  const original=originalReview(result.stdout);
-  await call(save(`review-reformat-r${round}-a${attempt}.md`,`只重排下列原文，不能重新审查、改结论或改条数。解析报错：${parsed.error}\n\n${result.stdout}`),true);
+  const parsed=parseReview(result.stdout,round); if (parsed.ok===true) return {review:parsed.review,evidence};
+  const repaired=await call(save(`review-reformat-r${round}-a${attempt}.md`,`第 ${round} 轮。只重排下列原文，不能重新审查、改结论或改条数。解析报错：${parsed.error}\n\n${result.stdout}`),true);
   const reformat=evidence.pop(); if (reformat) evidence.unshift(reformat); // 对外最后一份评审证据仍是原文。
   // 重排是找回格式，不是另一张放行票。从原文能确认的判定才可登记。
+  const original=originalReview(result.stdout,round,repaired.code || repaired.killed || repaired.overflow ? undefined : repaired.stdout);
   return original ? {review:original,evidence} : {error:parsed.error+"：原文不能安全判定结论",evidence};
 }

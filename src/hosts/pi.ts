@@ -4,7 +4,7 @@ import { identity } from "../infra/exec.ts";
 import { atomicWrite, digest, ifPresent, readText } from "../infra/files.ts";
 import { wake } from "../infra/paths.ts";
 import { Ledger, hasLedger, locked, type Entry } from "../core/store.ts";
-import { projectedStop, pendingStarts, state } from "../core/state.ts";
+import { noticeType, projectedStop, pendingStarts, state, windowStep } from "../core/state.ts";
 import { phaseView } from "../core/view.ts";
 interface Context {
   cwd:string; mode?:string; hasUI?:boolean; isIdle?():boolean; shutdown?():void; getContextUsage?():{percent:number|null}|undefined;
@@ -15,7 +15,12 @@ interface Pi {
   on(event:string,handler:(e:any,c:Context)=>any):void;
   sendMessage(message:{customType:string;content:string;display:boolean;details?:number},opts:{triggerTurn:boolean}):void
 }
-const mergeMessage="dev-loop-merge";
+const mergeMessage="dev-loop-merge"; // 沿用已写入会话的消息类型。
+function noticeText(r:Entry) {
+  if (r.type==="没部署") return r.text!;
+  if (r.result!=="成功") return `${r.check?.result || r.type+"失败"}：${r.text || r.result}`;
+  return r.type==="合入" ? `本地 dev ${r.value.result}：${r.value.devAfter}` : `${r.value.result}：${r.value.commit}`;
+}
 function savedNotice(raw:Buffer,n:number) {
   const lines=raw.toString("utf8").split("\n"); lines.pop(); // 不把未写完的行当送达，包括只缺 LF 的 JSON。
   return lines.some(line=>{
@@ -34,10 +39,14 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
     ? msg.content.filter((p:any)=>p.type==="text").map((p:any)=>p.text).join("\n") : String(msg?.content || "");
   const event=(data:Partial<Entry>)=>{
     if (!window) return;
-    locked(dir,l=>{
-      if (l.rows.findLast(r=>r.type==="窗口" && r.status==="开")?.n===window && !projectedStop(l)) l.add({type:"窗口",ref:window,...data});
+    const handled=locked(dir,l=>{
+      if (l.rows.findLast(r=>r.type==="窗口" && r.status==="开")?.n!==window || projectedStop(l)) return;
+      const s=data.type==="窗口原话" ? state(l,false) : undefined;
+      l.add({type:"窗口",ref:window,...data});
+      return s && (s.side("释放")?.value?.released || s.complete && !s.wait && !s.suspended && !s.todo.length && windowStep(data.text));
     });
     wake(dir,env);
+    if (handled) return {action:"handled"};
   };
   pi.on("session_start",(_e,ctx)=>{
     const id=ctx.sessionManager.getSessionId();
@@ -52,8 +61,8 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
         const ui=ctx.hasUI && ctx.ui, l=new Ledger(dir), s=state(l,!!ui);
         if (s.stop) {ctx.shutdown?.(); return;}
         if (s.window?.n!==window) return;
-        const {mergeNotices}=s, entries=s.undelivered;
-        const receiptWindow=s.complete && !s.t.after.length && !s.todo.length;
+        const entries=s.undelivered;
+        const receiptWindow=s.complete && !s.todo.length;
         const opening=!s.sent.length && !receiptWindow && env.LOOP_OPENING;
         if (!sending && !s.busy && !s.wait && !s.suspended && (!s.running || s.running.step==="开窗口") && ctx.isIdle?.()!==false && (opening || entries.length)) {
           sending=true;
@@ -68,15 +77,15 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
           const visible=phase==="完成" && s.proofs?.verified && !s.complete ? "收尾中" : phase;
           const next=`【${visible}】${s.t.name}${detail ? " · "+detail : ""} · 已用 ${s.returned("评审").length} 评审轮`;
           if (next!==title) {ui.setStatus("dev-loop","dev-loop "+next);ui.setTitle(next);title=next;}
-          if (ctx.isIdle?.()!==false) for (const r of mergeNotices) {
-            const text=r.result==="成功" ? `本地 dev ${r.value.result}：${r.value.devAfter}（未推送、未部署）`
-              : `合入失败：${r.text || r.result}`;
+          if (ctx.isIdle?.()!==false) for (const r of s.notices) {
+            const text=noticeText(r);
             const path=ctx.sessionManager.getSessionFile(), file=path && ifPresent(()=>realpathSync(path));
             const raw=file && ifPresent(()=>readFileSync(file));
             if (!file || !raw?.length) {
               // 新会话还没有磁盘记录时也能看回执；不把临时显示当作会话已保存。
-              if (widget!==r.n) { ui.setWidget?.(mergeMessage,[text]); widget=r.n; }
-              continue;
+              const last=s.notices.at(-1)!.n;
+              if (widget!==last) { ui.setWidget?.(mergeMessage,s.notices.map(noticeText)); widget=last; }
+              break;
             }
             if (unsaved?.n===r.n && unsaved.file===file) {
               // 补同一帧（保留 id/parentId），并把其后已写入的消息留在原顺序。
@@ -101,7 +110,7 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
                 return;
               }
             }
-            locked(dir,current=>current.add({type:"合入送达",ref:r.n,source:window}));
+            locked(dir,current=>current.add({type:noticeType(r),ref:r.n,source:window}));
             if (widget===r.n) { ui.setWidget?.(mergeMessage); widget=0; }
           }
         }
@@ -109,7 +118,7 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
     },opened && new Ledger(dir).task.config.inboxIntervalMs); timer?.unref?.();
   });
   pi.on("agent_start",()=>event({status:"忙"}));
-  pi.on("input",(e,ctx)=>{ if (ctx.mode==="tui" && e.source==="interactive" && e.text) event({type:"窗口原话",text:e.text}); });
+  pi.on("input",(e,ctx)=>{ if (ctx.mode==="tui" && e.source==="interactive" && e.text) return event({type:"窗口原话",text:e.text}); });
   pi.on("agent_settled",(e,ctx)=>{
     const last=ctx.sessionManager.getBranch().findLast(x=>x.message?.role==="assistant")?.message;
     const usage=ctx.getContextUsage?.()?.percent;

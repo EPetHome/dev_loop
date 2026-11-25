@@ -9,7 +9,7 @@ export const entrypoint=resolve(APP_ROOT,"src/cli/main.ts");
 export function wake(dir:string,env=process.env) {
   if (env.LOOP_WAKE==="manual") return;
   const p=spawn(process.execPath,[entrypoint,"tick","--all"],{
-    detached:true,stdio:"ignore",env:{...env,LOOP_TASKS_ROOT:dirname(dir),LOOP_TASK_DIR:undefined,LOOP_ROLE:undefined,LOOP_JOB:undefined}
+    cwd:dir,detached:true,stdio:"ignore",env:{...env,LOOP_TASKS_ROOT:dirname(dir),LOOP_TASK_DIR:undefined,LOOP_ROLE:undefined,LOOP_JOB:undefined}
   });
   p.on("error",console.error); p.unref();
 }

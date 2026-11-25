@@ -26,7 +26,10 @@ export async function deploy(l:Ledger,j:Entry):Promise<Outcome> {
     throw new InputError("线上仍有待确认的部署，必须先回退原尝试");
   const own=join(l.dir,`deploy-${sha.slice(0,7)}-${j.n}`), evidenceDir=interrupted?.value.evidenceDir || own,
     log=own+".log", onDev=isAncestor(t.repo,sha,devRef);
-  if (j.step==="部署" && !interrupted) requireGate(new Ledger(l.dir),sha);
+  if (j.step==="部署" && !interrupted) {
+    requireGate(new Ledger(l.dir),sha);
+    if (j.intent && !onDev) throw new InputError("交付提交未在本地 dev 上");
+  }
   if (j.step==="退回" && (last?.type!=="部署" || last.value?.executionId!==t.executionId || !cfg.rollback)) throw new InputError("只能退回项目最新一次部署，且须登记 rollback");
   const steps:{name:string;path:string;code:number;seconds:number;killed:boolean}[]=[];
   const perform=async (cwd:string,name:string,path:string,failed?:string,dir=evidenceDir)=>{

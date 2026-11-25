@@ -5,7 +5,7 @@ import { alive, identity, signalProcess } from "../infra/exec.ts";
 import { BusyError, errorText, maybe } from "../infra/files.ts";
 import { entrypoint, tasksRoot, wake } from "../infra/paths.ts";
 import { Ledger, allTasks, hasLedger, locked, type Entry, type Job, type Step } from "../core/store.ts";
-import { state, success, returnedMessage, resets, batchReady, batchPresent, pendingDeploy, waiting, windowSuspended } from "../core/state.ts";
+import { state, success, returnedMessage, resets, batchReady, batchPresent, pendingDeploy, waiting, windowSuspended, windowStep } from "../core/state.ts";
 import { candidate } from "../core/receive.ts";
 import { publish } from "../core/view.ts";
 import { newContext } from "../hosts/launch.ts";
@@ -27,19 +27,28 @@ export function decide(l:Ledger,now=Date.now()) {
   if (stop) return stop===l.last("停") && stop.result==="已放弃" && !rows.some(r=>r.type==="放弃" && success(r)) && !s.running && !s.queued
     ? tool(2,"放弃") : undefined;
   if (wait) return say(1,"等待："+wait.wait);
-  if (complete && ready && s.delivery && !t.after.length && !s.todo.length && !s.running && !s.queued && !s.suspended) {
-    // 已授权的自动收尾另走原规则。本分支只认完成之后的原话，不核放行证据。
-    const intents=rows.filter(r=>r.type==="合入意图" && r.sha===sha && r.n>complete.n);
-    const pending=intents.find(r=>!rows.some(e=>e.type==="合入" && e.intent===r.n));
-    if (pending) return tool(8,"合入",{intent:pending.n,key:pending.key || ""});
-    if (!s.side("合入")) {
-      const quote=rows.find((r,i)=>{
-        if (r.n<=complete.n || r.type!=="窗口原话" || r.text?.trim()!=="合入" || intents.some(e=>e.ref===r.n)) return false;
-        const before=rows.slice(0,i); // 这一句本身可以解除疑问或 Esc 中止，但不能追认成放行意图。
-        return !waiting(before) && !windowSuspended(before);
+  const closed=s.windowEvent?.status==="断", reopenNotice=s.notices.some(r=>r.intent) && !closed && !s.side("释放")?.value?.released;
+  if (complete && (!complete.key || complete.key===key) && ready && s.delivery && !s.todo.length && !s.running && !s.queued && !s.suspended) {
+    const merged=s.side("合入"), {intents}=s;
+    for (const intent of intents) {
+      const goal=intent.step!; if (s.side(goal)) continue;
+      const step=merged ? goal : "合入";
+      if (t.after.includes(step) || s.results.some(r=>r.intent===intent.n && (r.type===step || r.type==="没部署"))) continue;
+      const cfg=t.config.deploy;
+      if (step==="部署" && (!cfg?.cmd || !cfg.check || !cfg.rollback)) return say(8,"没部署：这个项目没有登记部署脚本",{
+        type:"没部署",sha,key,intent:intent.n
       });
-      if (quote) return say(8,quote.text!,{type:"合入意图",step:"合入",ref:quote.n,sha,key:complete.key || ""});
+      return tool(8,step,{intent:intent.n,key:intent.key || ""});
     }
+    // 这句话可能解开疑问或 Esc 中止，但不能追认为放行意图。
+    for (const [i,quote] of rows.entries()) if (quote.n>complete.n && quote.type==="窗口原话") {
+      const step=windowStep(quote.text);
+      if (!step || t.after.includes(step) || s.side(step) || intents.some(r=>r.text?.trim()===quote.text?.trim())) continue;
+      const before=rows.slice(0,i);
+      if (!waiting(before) && !windowSuspended(before)) return say(8,quote.text!,{type:step+"意图",step,ref:quote.n,sha,key:complete.key || ""});
+    }
+    if (!t.after.length && merged && intents.length && intents.every(r=>s.side(r.step!)) && !s.side("释放")
+        && !alive(s.window?.owner) && !reopenNotice) return tool(8,"释放");
   }
   if (s.running || s.queued || s.busy || s.suspended) return say(2,s.suspended ? "本人中止，等本人说话" : s.busy ? "窗口忙" : "已有工具在跑");
   if ((!ready || !s.windowLive && s.todo.length) && !batchReady(l)) return say(0,"等待同批前置卡或窗口名额");
@@ -69,7 +78,8 @@ export function decide(l:Ledger,now=Date.now()) {
   const devFault=settled && settled.ending!=="stop" && !settled.aborted && settled.n>cutoff && settled.n>=(s.window?.n || 0);
   const pending=s.todo.length>0, workPending=s.todo.some(r=>r.step!=="开窗口"), returned=(r:Entry)=>rows.some(e=>e.type==="发回" && e.ref===r.n);
   const rotate=(settled?.n || 0)>(s.window?.n || 0) && (newContext(settled) || (settled?.context || 0)>=cfg.newSessionAtContext);
-  if ((pending || devFault || !s.windowLive && (s.windowEvent?.status==="忙" || s.mergeNotices.length)) && (!s.windowLive || rotate))
+  if ((pending || devFault && !(complete && closed) || !s.windowLive && (s.windowEvent?.status==="忙" || reopenNotice))
+      && !s.side("释放")?.value?.released && (!s.windowLive || rotate))
     return attempt(3,"开窗口",{key:"",file:rotate && s.windowLive ? "新会话" : undefined});
   if (devFault && !returned(settled)) {
     if (settled.ending!=="error") return say(3,"非 stop："+settled.ending+"，不收货、不评审、不扣轮数",{type:"发回",ref:settled.n,todo:undefined});
@@ -152,13 +162,13 @@ export function tick(target?:string,root=tasksRoot(),now=Date.now(),env=process.
             p.on("error",console.error); p.unref(); l.add({...row,...job,owner:p.pid ? identity(p.pid) : undefined},now);
           } finally {closeSync(log);}
         } else if (row.type!=="调度" || l.last("调度")?.text!==row.text || l.last("调度")?.owner) {
-          l.add(row,now); advance=row.type==="完成" || row.type==="合入意图";
+          l.add(row,now); advance=row.type==="完成" || row.type.endsWith("意图") || row.type==="没部署";
         }
       }
       if (l.task.after.length && (l.open.batch?.length || 0)>1) {
-        const s=state(l); if (s.done) signalProcess(s.window?.owner);
+        const s=state(l); if (s.done && !s.complete) signalProcess(s.window?.owner);
       }
-      publish(l);
+      publish(l,now);
       return advance;
     },0);
     if (followUp) wake(dir,env);
