@@ -54,14 +54,17 @@ test("N5 A2 · 停 tick 心跳冻结，恢复首轮刷新；等本人和停止�
   assert.deepEqual(status(x), checkpoint);
   pulse(stoppedUntil);
   assert.deepEqual(status(x), {...checkpoint, updatedAt: new Date(stoppedUntil).toISOString()});
-  for (const row of [{type: "疑问", wait: "需求疑问", text: "需要确认"} as const, {type: "停", result: "已停止"}]) {
+  locked(x.dir, l => l.add({type: "窗口", status: "闲", ending: "stop"}, stoppedUntil));
+  for (const row of [{type: "疑问", text: "需要确认"}, {type: "停", result: "已停止"}]) {
     const now = stoppedUntil + minute;
     locked(x.dir, l => l.add(row, now));
     pulse(now);
     const before = status(x);
     assert.equal(before.state, row.type === "停" ? "cancelled" : "input_required");
+    pulse(now); // 确认已登记等待，后续心跳不再改序号。
+    const waiting = status(x);
     pulse(now + 15 * minute);
-    assert.equal(status(x).updatedAt, before.updatedAt);
-    assert.equal(status(x).seq, before.seq);
+    assert.equal(status(x).updatedAt, waiting.updatedAt);
+    assert.equal(status(x).seq, waiting.seq);
   }
 });

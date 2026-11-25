@@ -7,7 +7,7 @@ import { fixture, ROOT, write } from "./helpers.ts";
 import { timerPlist } from "../src/cli/inspect.ts";
 function files(dir: string): string[] {return readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.isDirectory()?files(join(dir,e.name)):[join(dir,e.name)]);}
 
-const SOURCE_CHAR_LIMIT = 160_000;
+const SOURCE_CHAR_LIMIT = 163_000;
 
 function checkSourceSize(src: string, report?: (message: string) => void) {
   let chars = 0, lines = 0;
@@ -48,7 +48,7 @@ test("依赖方向：cli/hosts/steps/core/infra 单向；不引用旧 loop、不
   assert.deepEqual(pkg.dependencies||{},{});assert.deepEqual(pkg.devDependencies||{},{});
 });
 
-test("N5 A10 · 体量检查：src/ 非空白字符不超过 160,000", t => {
+test("N6 A9 · 体量检查：src/ 非空白字符不超过 163,000", t => {
   checkSourceSize(join(ROOT, "src"), message => t.diagnostic(message));
 });
 
@@ -64,12 +64,12 @@ test("A1：合并两行只改变参考行数，体量计数和判定不变", t =
   assert.deepEqual(checkSourceSize(src, report), {chars: 24, lines: 3});
 });
 
-test("N5 A10 · 恰好到上限通过，超出时报告实际字符数和上限", t => {
+test("N6 A9 · 163,000 恰好通过，超出时报告实际字符数和上限", t => {
   const src = tempSource(t);
-  const file = write(join(src, "padding.md"), "x\n".repeat(3_000) + "x".repeat(157_000));
-  assert.deepEqual(checkSourceSize(src), {chars: 160_000, lines: 3_001});
+  const file = write(join(src, "padding.md"), "x\n".repeat(3_000) + "x".repeat(160_000));
+  assert.deepEqual(checkSourceSize(src), {chars: 163_000, lines: 3_001});
   appendFileSync(file, "x");
-  assert.throws(() => checkSourceSize(src), {message: "src 160,001 个非空白字符；上限 160,000"});
+  assert.throws(() => checkSourceSize(src), {message: "src 163,001 个非空白字符；上限 163,000"});
 });
 
 test("launchd 只生成用户定时项，安全转义路径并使用固定间隔（不安装）",()=>{

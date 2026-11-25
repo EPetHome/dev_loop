@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { fixture, until, write, sq, PASS, MUST, ROOT, NODE, getJson, writeFixtureScript } from "./helpers.ts";
+import { changedPromptRunner, fixture, until, write, sq, PASS, MUST, ROOT, NODE, getJson, writeFixtureScript } from "./helpers.ts";
 import { Ledger, locked, checksOf, PHASES } from "../src/core/store.ts";
 import { state } from "../src/core/state.ts";
 import { jsonLines } from "../src/infra/files.ts";
@@ -73,18 +73,18 @@ test("T3/T4/T6 · 检查期间十次并发叫醒只启动一份；闲窗不分�
   assert.equal(state(l).returned("评审").length,0);assert.equal(l.rows.filter(r=>r.type==="复测").length,2);assert.equal(text(inbox),before);
 });
 
-test("T7 · 同 SHA 改 test、localFiles 字节或评审提示词各重做两步",async t=>{
+test("T7 / N6 A3 · 未合入的同 SHA 改 test、localFiles 或评审提示词，tick 各重做两步",async t=>{
   const f=fixture(t), x=await f.prepare(), dir=x.dir;change(new Ledger(dir),"same sha");const {commit}=await receiver(f,dir);
   await f.pump(dir,complete);
   const card=getJson(f.card);card.tasks[0].test="echo 同一 SHA 新测试";write(f.card,JSON.stringify(card));
   await f.pump(dir,l=>l.rows.filter(r=>r.type==="完成").length===2);
   write(join(f.repo,"local.txt"),"new local material"); await f.pump(dir,l=>l.rows.filter(r=>r.type==="完成").length===3);
-  // 隔离 runner 使用新的规则文件，不修改本仓库、不影响并行用例。
-  const copy=join(f.base,"dev-loop");execFileSync("cp",["-R",join(ROOT,"src"),f.base]);rmSync(copy,{force:true});
-  write(join(f.base,"config/defaults.json"),text(join(ROOT,"config/defaults.json")));
-  const rules=join(f.base,"src/core/review-prompt.md");appendFileSync(rules,"\n新的评审规则。\n");
-  for(const cmd of ["复测","评审"]) execFileSync(NODE,[join(f.base,"src/cli/main.ts"),cmd,x.executionId,"--json"],{env:f.env,stdio:["ignore","pipe","pipe"]});
-  const l=new Ledger(dir);for(const step of ["复测","评审"]) {
+  const run=changedPromptRunner(f);
+  const l=await f.pump(dir,l=>l.rows.filter(r=>r.type==="完成").length===4,{pulse:async()=>{
+    assert.deepEqual((await run(["tick",x.executionId])).errors,[]);
+  }});
+  assert.equal(l.last("合入"),undefined);
+  for(const step of ["复测","评审"]) {
     const rows=l.rows.filter(r=>r.type===step && r.check);assert.equal(rows.length,4);assert.equal(new Set(rows.map(r=>r.key)).size,4);assert(rows.every(r=>r.sha===commit));
   }
 });
@@ -113,7 +113,7 @@ test("T17 · PA 回执、公开阶段、等待翻译；显式未验证意图才�
   assert.equal(r.state,"working");assert(r.status.endsWith("status.json"));
   await f.call(["准备",r.executionId]);const l=()=>new Ledger(r.taskDir), x=l().task;
   await f.call(["提问","是否删旧入口"],x.worktree,{LOOP_TASK_DIR:x.dir});
-  const listed=(await f.call(["查询","--all","--brief"])).executions[0];assert.equal(listed.protocol,"loop-status/1");assert.equal(listed.dispatchId,"delivery-1");assert.equal(listed.loop.wait,"停下没交付");
+  const listed=(await f.call(["查询","--all","--brief"])).executions[0];assert.equal(listed.protocol,"loop-status/1");assert.equal(listed.dispatchId,"delivery-1");assert.equal(listed.loop.wait,"需求疑问");
   await f.call(["答复",x.executionId,"--话","不删"]);assert.equal(l().last("答复")!.text,"不删");
   locked(x.dir,b=>b.add({type:"发回",step:"评审",level:"评审",count:1,wait:"轮数用完",text:"已用完"}));
   const more=await f.call(["续跑",x.executionId]);assert.equal(more.status.loop.reviewAllowance,5);

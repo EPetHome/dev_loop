@@ -54,9 +54,20 @@ export function evidence(rows:Entry[],sha:string,key:string,pinnedTree:string) {
 }
 export const acceptanceOf=(rows:Entry[],sha?:string,key?:string)=>rows.findLast(r=>
   r.type==="接受未验证" && r.sha===sha && (key===undefined || r.key===key) && r.text?.trim());
+export const mergedOf=(l:Ledger,sha=l.delivery?.commit)=>sha ? l.rows.findLast(r=>
+  r.type==="合入" && r.sha===sha && r.result==="成功" && !r.kind) : undefined;
+
+export function mergedBinding(l:Ledger,sha:string,merge=mergedOf(l,sha)) {
+  if (!merge) return;
+  const {promptHash="",acceptanceHash="",e2eHash}=merge.check || {};
+  return {sha,key:merge.key || "",tree:merge.check?.tree || l.delivery!.tree,
+    hashes:{promptHash,acceptanceHash,e2eHash},unverified:merge.value?.unverified===true};
+}
 export function requireGate(l:Ledger,sha:string) {
   if (!l.delivery || l.delivery.commit!==sha) throw new InputError("版本不是最后一次收货提交");
-  const b=binding(l,sha), {verified,accepted}=evidence(l.rows,sha,b.key,b.tree);
+  // 已合入版本的收尾核对原放行绑定，不再读取当前检查输入。
+  const merge=mergedOf(l,sha), b=mergedBinding(l,sha,merge) || binding(l,sha);
+  const {verified,accepted}=evidence(merge ? l.rows.slice(0,l.rows.indexOf(merge)) : l.rows,sha,b.key,b.tree);
   if (!verified && !accepted) throw new InputError("放行资格不足：此提交同输入须有复测通过、评审通过，或本人的接受未验证意图");
   return {...b,unverified:!verified};
 }

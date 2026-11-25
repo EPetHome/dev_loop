@@ -1,26 +1,53 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { basename, isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
+const ownerKey = "DEV_LOOP_FIXTURE_OWNER";
+const ownerId = (base: string) => Buffer.from(base).toString("base64url");
+export const fixtureOwner = (base: string) => ({[ownerKey]: ownerId(base)});
+
+function ps(args: string[]) {
+  const result = spawnSync("ps", args, {encoding: "utf8", maxBuffer: 32 * 1024 * 1024});
+  // 带环境的扫描只提取归属标记，不把宿主环境带进诊断。
+  if (result.status !== 0) throw new Error(`自检无法读取进程表：${result.error?.message || result.status}`);
+  return result.stdout.split("\n");
+}
+
 function processTable() {
-  return execFileSync("ps", ["-axww", "-o", "pid=,ppid=,pgid=,stat=,command="], {encoding: "utf8"})
-    .split("\n").flatMap(line => {
-      const row = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
-      if (!row || row[4].startsWith("Z")) return []; // 僵尸已退出，没有可结束的命令。
-      const [, pid, ppid, pgid, stat, command] = row;
-      return [{pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), stat, command}];
-    });
+  const rows = ps(["-axww", "-o", "pid=,ppid=,pgid=,stat=,command="]).flatMap(line => {
+    const row = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
+    if (!row || row[4].startsWith("Z")) return []; // 僵尸已退出，没有可结束的命令。
+    const [, pid, ppid, pgid, stat, command] = row;
+    return [{pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), stat, command}];
+  });
+  const marker = new RegExp(`(?:^|\\s)${ownerKey}=([\\w-]+)(?=$|\\s)`);
+  const marked = new Map(ps([process.platform === "darwin" ? "-axwwE" : "axwwe", "-o", "pid=,command="])
+    .flatMap(line => {
+      const row = line.match(/^\s*(\d+)\s+(.*)$/);
+      return row && marker.test(row[2]) ? [[Number(row[1]), row[2]] as const] : [];
+    }));
+  return rows.map(row => {
+    const full = marked.get(row.pid);
+    const owner = full?.startsWith(row.command + " ") ? marker.exec(full.slice(row.command.length))?.[1] : undefined;
+    return {...row, owner};
+  });
 }
 
 type ProcessRow = ReturnType<typeof processTable>[number];
-function belongsTo(base: string) {
+function scope(base: string, table: ProcessRow[]) {
   if (!isAbsolute(base) || !/^dev-loop-test-[a-zA-Z0-9]{6}$/.test(basename(base))) throw new Error(`非测试临时目录：${base}`);
-  const path = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const token = new RegExp(`(?:^|[\\s'"=])(?:file://)?${path}(?=$|[/\\s'"])`);
-  return ({command}: ProcessRow) => token.test(command);
+  const id = ownerId(base), children = table.filter(p => p.pid !== process.pid && (!p.owner || p.owner === id));
+  const owned = new Set(children.filter(p => p.owner === id).map(p => p.pid));
+  // 有些系统进程不显示环境；已有归属的独立组和子进程仍可核对。
+  const groups = new Set(children.filter(p => owned.has(p.pid) && p.pid === p.pgid).map(p => p.pgid));
+  for (let size = -1; size !== owned.size;) {
+    size = owned.size;
+    for (const p of children) if (owned.has(p.ppid) || groups.has(p.pgid)) owned.add(p.pid);
+  }
+  return table.filter(p => owned.has(p.pid));
 }
 
-export const fixtureProcesses = (base: string) => processTable().filter(belongsTo(base));
+export const fixtureProcesses = (base: string) => scope(base, processTable());
 
 function kill(pid: number) {
   try { process.kill(pid, "SIGKILL"); }
@@ -28,24 +55,32 @@ function kill(pid: number) {
 }
 
 export async function stopFixtureProcesses(base: string) {
-  const owns = belongsTo(base), deadline = Date.now() + 2000;
+  const deadline = Date.now() + 2000;
   for (;;) {
-    const table = processTable(), targets = table.filter(owns);
-    if (!targets.length || Date.now() >= deadline) return; // 未退出的由收尾断言报出。
+    const table = processTable(), targets = scope(base, table);
+    if (!targets.length) return;
+    if (Date.now() >= deadline) throw residualError(targets);
+    const owned = new Set(targets.map(p => p.pid));
     for (const pgid of new Set(targets.map(p => p.pgid))) {
       const group = table.filter(p => p.pgid === pgid);
-      // 开窗组的 launcher 未必在账本里。组内每个活进程都匹配本次目录才整组结束；不碰同组的其他进程。
-      const scoped = (p: ProcessRow) => p.pid !== process.pid && owns(p);
-      if (pgid > 1 && group.every(scoped)) kill(-pgid);
-      else for (const p of group.filter(scoped)) kill(p.pid);
+      // 不结束同时有非本用例成员的组（如 Node 测试运行器所在的组）。
+      if (pgid > 1 && group.every(p => owned.has(p.pid))) kill(-pgid);
+      else for (const p of group.filter(p => owned.has(p.pid))) kill(p.pid);
     }
     await delay(15);
   }
 }
 
+const residualError = (rows: ProcessRow[]) => new Error(`自检遗留进程：\n${rows.map(p => `${p.pid} (组 ${p.pgid}) ${p.command}`).join("\n")}`);
 export function assertNoFixtureProcesses(...bases: string[]) {
   if (!bases.length) return;
-  const table = processTable();
-  const residual = bases.flatMap(base => table.filter(belongsTo(base)));
-  if (residual.length) throw new Error(`自检遗留进程：\n${residual.map(p => `${p.pid} (组 ${p.pgid}) ${p.command}`).join("\n")}`);
+  const table = processTable(), residual = new Set<ProcessRow>();
+  for (const base of bases) {
+    scope(base, table).forEach(p => residual.add(p));
+    // 命令行的完整目录仅作最后查漏，不据此给未确认归属的进程发信号。
+    const path = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const token = new RegExp(`(?:^|[\\s'"=])(?:file://)?${path}(?=$|[/\\s'"])`);
+    table.filter(p => p.pid !== process.pid && token.test(p.command)).forEach(p => residual.add(p));
+  }
+  if (residual.size) throw residualError([...residual]);
 }

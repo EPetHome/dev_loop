@@ -8,7 +8,8 @@ import { Ledger, hasLedger, batchResult, type Entry, type Phase } from "./store.
 import { binding, evidence } from "./inputs.ts";
 export const waitName=(r:Entry)=>r.wait==="轮数用完"
   ? r.level==="评审" ? "评审必修到上限" : r.level==="复测" ? "复测退回到上限" : "收尾没走完"
-  : r.wait==="环境修不好" ? ["合入","部署","推送","释放","退回"].includes(r.step || "") ? "收尾没走完" : "复测环境未就绪" : "停下没交付";
+  : r.wait==="环境修不好" ? ["合入","部署","推送","释放","退回"].includes(r.step || "") ? "收尾没走完" : "复测环境未就绪"
+  : r.wait==="需求疑问" ? "需求疑问" : "停下没交付";
 const choices={
   "轮数用完":["收窄：按新要求返修","加轮：继续检查新交付","接受未验证：显式合入当前版本","停：保留现场"],
   "需求疑问":["答复：按原话继续","停：保留现场"],"开发推不动":["答复：给开发新的方向","停：保留现场"],
@@ -19,23 +20,24 @@ export function phaseView(l:Ledger,s:CardState) {
   const {wait,stop,suspended,proofs,delivery}=s, working=s.running || s.queued;
   const released=s.side("释放")?.value?.released===true;
   const lastResult=s.results.at(-1);
-  let phase:Phase | "本人中止", detail:string | undefined;
+  let phase:Phase | "本人中止" | "开发中·有疑问", detail:string | undefined;
   if (stop) phase=stop.result==="已放弃" && stop===l.last("停") ? "已放弃" : "已停止";
   else if (wait) phase="等你";
   else if (suspended) phase="本人中止";
+  else if (s.busy && s.question) phase="开发中·有疑问";
   else if (working) {
     const step=working.step;
     phase=(step && stage[step]) || "开发中";
     if (step && phase!==`${step}中`) detail=`正在${step}`;
   } else {
     if (!s.ready) phase="准备中";
-    else if (lastResult?.intent && lastResult.result==="失败")
+    else if (lastResult?.intent && lastResult.result==="失败" && !s.side(lastResult.type))
       phase=lastResult.check?.result==="推送结果不确定" ? "推送结果不确定" : `${lastResult.type}失败` as Phase;
     else if (s.done) {
       const rollback=l.last("退回"), latest=windowCommands.flatMap(([step])=>s.side(step) || []).sort((a,b)=>b.n-a.n)[0];
       if (rollback?.result==="成功" && rollback.n>(s.side("部署")?.n || 0)) phase="已退回";
       else phase=latest ? `已${latest.type}` as Phase : "完成";
-    } else if (!s.todo.length && proofs?.verified) phase="收尾中";
+    } else if (!s.todo.length && (s.merged || proofs?.verified)) phase="收尾中";
     else if (!s.todo.length && delivery && !proofs?.review) phase="已交付";
     else phase="开发中";
     if (released) detail="已释放";
@@ -43,17 +45,19 @@ export function phaseView(l:Ledger,s:CardState) {
   return {phase,working,released,detail};
 }
 export function report(l:Ledger,verbose=false) {
-  const s=state(l),{t,rows,wait,stop,proofs,delivery}=s;
+  const s=state(l),{t,rows,wait,stop,delivery}=s;
   const {phase:displayPhase,working,released}=phaseView(l,s);
-  const phase=displayPhase==="本人中止" ? "开发中" : displayPhase; // 保持 PA 的 loop.phase 取值。
+  const phase=displayPhase==="本人中止" || displayPhase==="开发中·有疑问" ? "开发中" : displayPhase; // 保持 PA 的 loop.phase 取值。
   const options=wait?.wait ? choices[wait.wait] : [],
     message=stop ? "任务已停止；保留分支和证据"
       : wait ? `${wait.wait}：${wait.text}\n不回就保留现场。\n${options.join(" / ")}`
       : displayPhase==="本人中止" ? "本人中止，等本人说话"
-      : s.done && proofs?.accepted && !proofs.verified ? `${phase}（接受未验证）`
+      : displayPhase==="开发中·有疑问" ? `${displayPhase}：${s.question?.text}`
+      : s.done && s.merged?.value?.unverified ? `${phase}（接受未验证）`
       : working ? `正在${working.step}` : (s.todo.at(-1)?.todo || phase);
-  const test=rows.findLast(r=>r.type==="复测" && r.sha===delivery?.commit && r.check), c=test?.check;
-  const durations={developmentMs:0,testMs:0,reviewMs:0,inputMs:0,selfMs:0}, stops=rows.filter(r=>r.wait || r.type==="停").slice(-50).map(r=>{
+  const tests=rows.filter(r=>r.type==="复测" && r.sha===delivery?.commit && r.check);
+  const test=(s.merged && tests.findLast(r=>r.key===s.key)) || tests.at(-1), c=test?.check;
+  const durations={developmentMs:0,testMs:0,reviewMs:0,inputMs:0,selfMs:0}, stops=rows.filter(r=>r.wait && r.type!=="疑问" || r.type==="停").slice(-50).map(r=>{
     const resolve=rows.find(e=>e.n>r.n && (resets.includes(e.type) || e.type==="停" || r.wait==="需求疑问" && e.type==="窗口原话"));
     durations.inputMs+=Math.max(0,(resolve ? Date.parse(resolve.at) : Date.now())-Date.parse(r.at));
     return {
@@ -87,7 +91,7 @@ export function report(l:Ledger,verbose=false) {
       pendingReturn:s.undelivered.map(r=>r.todo).join("\n\n") || null,answerCount:rows.filter(r=>r.type==="答复").length,
       facts:{name:t.name,startedAt:createdAt,stops,resumes:rows.filter(r=>["续跑","答复","加轮"].includes(r.type)).length},
       ...(c && {retest:{commit:c.commit,result:c.result,attempt:c.attempt,missingScenarios:c.missingScenarios || [],canAccept:false,
-        stale:test?.key!==s.key,detail:c.detail,evidence:c.evidence}})}};
+        stale:!s.merged && test?.key!==s.key,detail:c.detail,evidence:c.evidence}})}};
   if (!verbose) return status;
   const audit=rows.filter(r=>r.type==="完成" || r.type==="合入" && (r.result==="成功" || !r.kind)).flatMap(r=>{
     const sha=r.sha || r.check?.commit || delivery?.commit, b=r.key ? {key:r.key,tree:r.boundTree || r.check?.tree || ""} : sha && maybe(()=>binding(l,sha));

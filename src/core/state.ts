@@ -1,11 +1,11 @@
 import { join } from "node:path";
 import { alive } from "../infra/exec.ts";
-import { acceptanceOf, binding, evidence } from "./inputs.ts";
+import { acceptanceOf, binding, evidence, mergedOf } from "./inputs.ts";
 import { maybe } from "../infra/files.ts";
 import { Ledger, hasLedger, type Entry, type Step } from "./store.ts";
 export const resets = ["答复","续跑","加轮","接受未验证"];
-export const waiting = (rows:Entry[])=>rows.findLast(r=>r.wait && !rows.some(e=>
-  e.n>r.n && (resets.includes(e.type) || r.wait==="需求疑问" && e.type==="窗口原话")));
+export const waiting = (rows:Entry[], eligible:(r:Entry)=>unknown=r=>r.wait || r.type==="疑问")=>rows.findLast(r=>eligible(r) && !rows.some(e=>
+  e.n>r.n && (resets.includes(e.type) || (r.wait==="需求疑问" || r.type==="疑问") && e.type==="窗口原话")));
 const lastSettled=(rows:Entry[])=>rows.findLast(r=>r.type==="窗口" && r.status==="闲");
 export const windowSuspended=(rows:Entry[],settled=lastSettled(rows))=>settled?.aborted && !rows.some(r=>
   r.n>settled.n && ["答复","窗口原话","续跑"].includes(r.type));
@@ -36,20 +36,30 @@ export function batchReady(l:Ledger) {
     && siblings(l,l.open.deps || []).every(p=>p && state(p).side("合入"));
 }
 export function state(l:Ledger, evaluate=true) {
-  const {rows,task:t,delivery}=l, commit=delivery?.commit, b=evaluate && commit ? maybe(()=>binding(l,commit)) : undefined;
-  const proofs=b ? evidence(rows,b.sha,b.key,b.tree) : undefined, key=b?.key || "", sha=commit || t.baseCommit;
+  const {rows,task:t,delivery}=l, commit=delivery?.commit, merged=mergedOf(l);
+  const b=!merged && evaluate && commit ? maybe(()=>binding(l,commit)) : undefined;
+  const proofs=b ? evidence(rows,b.sha,b.key,b.tree) : undefined, key=merged?.key || b?.key || "", sha=commit || t.baseCommit;
   const last=l.last("提交")?.n || 0;
   const complete=rows.findLast(r=>r.type==="完成" && r.n>last && (!r.sha || r.sha===sha));
-  const wait=waiting(rows);
   const stop=projectedStop(l), ready=!!l.last("准备好"), window=rows.findLast(r=>r.type==="窗口" && r.status==="开"), windowEvent=l.last("窗口");
   const windowLive=windowEvent?.status!=="断" && alive(window?.owner), busy=windowLive && windowEvent?.status==="忙";
   const settled=lastSettled(rows), suspended=windowSuspended(rows,settled);
   const accepted=acceptanceOf(rows,commit), receipt=rows.findLast(r=>r.type==="收货" && r.sha===commit && r.result==="成功" && r.value?.reused);
-  const todo=rows.filter(r=>r.todo && r.n>Math.max(last,accepted?.n || 0) && !(r.type==="答复" && r.n<(receipt?.n || 0))),
+  const question=waiting(rows,r=>r.type==="疑问" && r.n>(merged?.n || 0));
+  const questionReady=question && !busy && !suspended && question.n>Math.max(last,receipt?.n || 0);
+  const waitRow=waiting(rows,r=>{
+    if (r.type==="疑问") return questionReady && r===question;
+    if (r.type==="等本人" && r.wait==="需求疑问" && !r.step && r.ref!==undefined) return questionReady && r.ref===question.n;
+    return r.wait && (!merged || r.n>merged.n && r.type!=="发回" && (!r.step || ["部署","推送","释放","退回"].includes(r.step)));
+  });
+  const wait=waitRow?.type==="疑问" ? {...waitRow,wait:"需求疑问" as const} : waitRow;
+  const todo=rows.filter(r=>r.todo && (!merged || r.type==="答复" && r.n>merged.n)
+    && r.n>Math.max(last,accepted?.n || 0) && !(r.type==="答复" && r.n<(receipt?.n || 0))),
     sent=rows.filter(r=>r.type==="送达" && r.ref===window?.n), sentIds=new Set(sent.flatMap(r=>r.sent || []));
   const undelivered=todo.filter(r=>!sentIds.has(r.n)), starts=pendingStarts(l);
   const running=starts.find(r=>r.step!=="收货" && (r.step==="合入" && r.intent || alive(r.owner)));
-  const intents=rows.filter(r=>complete && r.n>complete.n && r.sha===sha && ["合入意图","部署意图","推送意图"].includes(r.type));
+  const finishFrom=complete || merged;
+  const intents=rows.filter(r=>finishFrom && r.n>finishFrom.n && r.sha===sha && ["合入意图","部署意图","推送意图"].includes(r.type));
   const results=rows.filter(r=>r.sha===sha && (r.type==="没部署" || windowCommands.some(([step])=>r.type===step)
     && (r.intent || complete && r.n>complete.n && t.after.includes(r.type))));
   const notified=new Set(rows.filter(r=>r.type==="合入送达" || r.type==="收尾送达").map(r=>r.ref));
@@ -57,15 +67,16 @@ export function state(l:Ledger, evaluate=true) {
   const schedule=rows.findLast(r=>r.type==="调度" && r.owner),
     queued=schedule?.owner && !rows.some(r=>r.type==="开始" && r.source===schedule.n
       || r.type===schedule.step && r.intent && r.ref===schedule.n) && alive(schedule.owner) ? schedule : undefined;
-  const side=(step:string)=>rows.findLast(r=>r.type===step && r.sha===sha && success(r) && (r.key===key || step==="释放"));
+  const side=(step:string)=>step==="合入" ? merged : rows.findLast(r=>r.type===step && r.sha===sha && success(r)
+    && (merged || r.key===key || step==="释放"));
   const returned=(step:Step)=>rows.filter(r=>r.type==="发回" && r.step===step && r.count===1);
   const levels={复测:t.limits.测试,评审:t.limits.开发评审,部署:t.limits.部署},
     allowance=(step:keyof typeof levels)=>levels[step].maxRepairs+rows.filter(r=>r.type==="加轮" && r.level===step).reduce((n,r)=>n+(r.count || 0),0);
-  const done=Boolean(proofs?.verified || proofs?.accepted && side("合入")
+  const done=Boolean(merged || proofs?.verified
     || !t.after.length && proofs?.test?.check?.result==="没验证" && proofs.review?.check?.result==="通过" && !proofs.review.blocker)
     && t.after.every(step=>side(step)) && (!t.after.length || !!side("释放"));
-  return {t,rows,delivery,sha,key,b,proofs,ready,wait,stop,window,windowEvent,windowLive,busy,settled,suspended,
-    todo,undelivered,sent,starts,running,queued,side,returned,allowance,done,last,complete,intents,results,notices};
+  return {t,rows,delivery,sha,key,b,proofs,merged,ready,wait,question,stop,window,windowEvent,windowLive,busy,settled,suspended,
+    todo,undelivered,sent,starts,running,queued,side,returned,allowance,done,last,complete,finishFrom,intents,results,notices};
 }
 export type CardState = ReturnType<typeof state>;
 export const returnedMessage=(s:CardState,step:"复测"|"评审"|"部署",raw:string)=>{
