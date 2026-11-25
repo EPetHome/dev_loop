@@ -144,6 +144,61 @@ const tickTwice = async (f: ReturnType<typeof fixture>) => {
   for (let i = 0; i < 2; i++) assert.deepEqual((await f.call(["tick", "--all"])).errors, []);
 };
 
+for (const words of ["部署", "合入、部署", "推送"]) test(`N5 A3 · 窗口说${words}，先合入再执行并显示两个提交号`, async t => {
+  const f = fixture(t, {config: {deploy: {cmd: "deploy.sh", check: "check.sh", rollback: "rollback.sh"}}});
+  writeFixtureScript(join(f.repo, "deploy.sh"), "sh", 'printf "%s" "$LOOP_DEPLOY_COMMIT" > "$LOOP_EVIDENCE_DIR/commit"\n');
+  for (const step of ["check", "rollback"]) writeFixtureScript(join(f.repo, step + ".sh"), "sh", "exit 0\n");
+  f.git("add", "."); f.git("commit", "-m", "deployment doubles");
+  const remote = join(f.base, "origin.git"), before = f.git("rev-parse", "dev");
+  f.git("init", "--bare", remote); f.git("remote", "add", "origin", remote); f.git("push", "origin", "dev");
+  const {x, view, commit} = await receipt(f);
+  await complete(f, x);
+  const raw = ` \t${words}\n `, step = words === "推送" ? "推送" : "部署";
+  view.input(raw);
+  const l = await f.pump(x.dir, l => !!l.last(step));
+  const intents = l.rows.filter(r => r.type.endsWith("意图")), merged = l.last("合入")!, result = l.last(step)!;
+  assert.deepEqual(intents.map(r => [r.type, r.text, r.ref, r.sha]), [[step + "意图", raw, l.last("窗口原话")!.n, commit]]);
+  assert.equal(merged.intent, intents[0].n); assert.equal(result.intent, intents[0].n);
+  assert.equal(merged.result, "成功"); assert.equal(result.result, "成功"); assert(merged.n < result.n);
+  const tip = f.git("rev-parse", "dev"), deployed = step === "部署";
+  assert.equal(f.git("rev-parse", "dev^2"), commit);
+  assert.equal(f.git("--git-dir", remote, "rev-parse", "dev"), deployed ? before : tip);
+  if (deployed) assert.equal(readFileSync(join(result.value.evidenceDir, "commit"), "utf8"), commit);
+  assertWindow(view, x, "已" + step);
+  assert.deepEqual(view.messages, [`本地 dev 已合入：${tip}`, `已${step}：${deployed ? commit : tip}`]);
+});
+
+test("N5 A4 · 缺部署脚本只合入，窗口解释未部署且重复原话不执行", async t => {
+  const f = fixture(t), {x, view} = await receipt(f);
+  await complete(f, x);
+  view.input("合入、部署");
+  const l = await f.pump(x.dir, l => !!l.last("没部署"));
+  assert.equal(l.last("合入")?.result, "成功");
+  assert(!l.rows.some(r => r.type === "部署" || r.step === "部署" && r.type === "开始"));
+  assertWindow(view, x, "已合入");
+  assert.deepEqual(view.messages, [`本地 dev 已合入：${l.last("合入")!.value.devAfter}`, "没部署：这个项目没有登记部署脚本"]);
+  view.input("  合入、部署  ");
+  await tickTwice(f);
+  const again = new Ledger(x.dir);
+  assert.equal(again.rows.filter(r => r.type === "部署意图").length, 1);
+  assert.equal(again.rows.filter(r => r.type === "没部署").length, 1);
+  view.refresh(); assert.equal(view.messages.length, 2);
+});
+
+test("N5 · 推送被拒给出原因，同一句原话不重试，也不释放", async t => {
+  const f = fixture(t), {x, view} = await receipt(f);
+  await complete(f, x);
+  view.input("推送");
+  const l = await f.pump(x.dir, l => !!l.last("推送"));
+  assert.equal(l.last("合入")?.result, "成功");
+  assert.equal(l.last("推送")?.result, "失败");
+  assertWindow(view, x, "推送失败");
+  assert.match(view.messages[1], /推送失败：没有 origin/);
+  view.input("推送"); await tickTwice(f);
+  assert.equal(new Ledger(x.dir).rows.filter(r => r.type === "推送").length, 1);
+  assert(existsSync(x.worktree));
+});
+
 test("N4 A1/A3 · 完成后 Pi 原话只触发一次本地合入，窗口显示合入提交", async t => {
   const f = fixture(t), remote = join(f.base, "remote.git");
   f.git("init", "--bare", remote);
@@ -228,7 +283,7 @@ syncBuiltinESMExports();`);
   assert.equal(f.git("rev-list", "--count", "--merges", "dev"), applied ? "1" : "0");
 });
 
-test("N4 A2 · 评审中说合入，通过后旧原话不补成意图", async t => {
+test("N4 A2 / N5 A6 · 评审中说合入或部署，通过后旧原话不补成意图", async t => {
   const f = fixture(t, {reviewer: `touch "$LOOP_TASK_DIR/review-ready"
 while [ ! -e "$LOOP_TASK_DIR/review-go" ]; do sleep .03; done
 printf '%s' ${sq(PASS)}`});
@@ -238,6 +293,7 @@ printf '%s' ${sq(PASS)}`});
     await until(x.dir, () => existsSync(join(x.dir, "review-ready")), Boolean);
     assertWindow(view, x, "评审中");
     view.input("合入");
+    view.input("部署");
     const inReview = new Ledger(x.dir);
     assert(inReview.last("窗口原话")!.n > inReview.last("开始")!.n);
     assert.equal(inReview.last("评审"), undefined);
@@ -248,22 +304,22 @@ printf '%s' ${sq(PASS)}`});
   const done = await complete(f, x);
   assertWindow(view, x, "完成");
   assert(done.last("完成")!.n > done.last("窗口原话")!.n);
+  assert.deepEqual(done.rows.filter(r => r.type === "窗口原话").map(r => r.text), ["合入", "部署"]);
   await tickTwice(f);
-  assert.equal(quoteIntents(new Ledger(x.dir)).length, 0);
-  assert.equal(new Ledger(x.dir).last("合入"), undefined);
+  assert(!new Ledger(x.dir).rows.some(r => r.type.endsWith("意图") || r.type === "合入" || r.type === "部署"));
   assert.equal(f.git("rev-parse", "dev"), before);
 });
 
-test("N4 A4 · 完成后合入吧、先别合入只记窗口原话", async t => {
+test("N4 A4 / N5 A6 · 完成后表外说法只记窗口原话", async t => {
   const f = fixture(t), {x, view} = await receipt(f), before = f.git("rev-parse", "dev");
   await complete(f, x);
-  for (const text of ["合入吧", "先别合入"]) view.input(text);
+  const others = ["合入吧", "先别合入", "部署一下", "先别部署", "合入,部署"];
+  for (const text of others) view.input(text);
   view.input("合入", "extension");
   await tickTwice(f);
   const l = new Ledger(x.dir);
-  assert.deepEqual(l.rows.filter(r => r.type === "窗口原话").map(r => r.text), ["合入吧", "先别合入"]);
-  assert.equal(quoteIntents(l).length, 0);
-  assert.equal(l.last("合入"), undefined);
+  assert.deepEqual(l.rows.filter(r => r.type === "窗口原话").map(r => r.text), others);
+  assert(!l.rows.some(r => r.type.endsWith("意图") || r.type === "合入" || r.type === "部署"));
   assert.equal(f.git("rev-parse", "dev"), before);
   assertWindow(view, x, "完成");
   assert.deepEqual(view.messages, []);

@@ -13,7 +13,7 @@ import { merge } from "../steps/merge.ts";
 import { deploy } from "../steps/deploy.ts";
 import { push } from "../steps/push.ts";
 import { gitText, commitOf, tree, worktreeOf, isAncestor, releaseChanges } from "../infra/git.ts";
-import { identity, signalProcess } from "../infra/exec.ts";
+import { alive, identity, signalProcess } from "../infra/exec.ts";
 import { errorText, lock, maybe, span } from "../infra/files.ts";
 import { wake } from "../infra/paths.ts";
 import { projectFile } from "../infra/project.ts";
@@ -31,7 +31,7 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
     const claim=locked(dir,l=>{
       const s=state(l), {t}=s, scheduled=request && s.queued?.n===request && s.queued.owner?.pid===process.pid ? s.queued : undefined;
       if (request && !scheduled) return {skipped:true};
-      const j=scheduled || job, step=job.step, repair=j.repair, intent=step==="合入" ? scheduled?.intent : undefined;
+      const j=scheduled || job, step=job.step, repair=j.repair, intent=scheduled?.intent;
       if (repair && (!scheduled || step!=="部署" || pendingDeploy(l)?.ref!==repair)) return {skipped:true};
       let sha:string;
       try {
@@ -47,7 +47,7 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
         if (step==="收货" && (request && s.busy || !s.busy && s.settled && s.settled.ending!=="stop")) throw new InputError("本轮未正常结束，不收货");
         if (!repair && checkedSteps.includes(step)) {
           if (step!=="退回" && sha!==s.sha || job.target && commitOf(t.repo,job.target)!==sha) throw new InputError("目标已变化：当前收货为 "+s.sha);
-          // 窗口原话可能启动 Pi 对话，但本地合入仍只针对已收货的 SHA。
+          // 窗口意图只针对已收货的 SHA，不等待新的 Pi 对话结束。
           if (!intent && (s.busy || s.settled?.ending && s.settled.ending!=="stop" && s.settled.n>s.last && !accept && !s.proofs?.accepted))
             throw new InputError("等待开发窗口正常停下");
           if (!s.delivery) throw new InputError("没有交付记录"); b=binding(l,sha);
@@ -60,7 +60,7 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
         throw e;
       }
       const key=b?.key || j.key || "";
-      const cached=intent ? undefined : l.rows.findLast(r=>r.type===step && r.sha===sha && r.key===key && success(r));
+      const cached=l.rows.findLast(r=>r.type===step && r.sha===sha && r.key===key && success(r));
       if (!repair && (step==="准备" && s.ready || step==="开窗口" && s.windowLive && !j.file || cached && !["开窗口","退回","分诊","收货"].includes(step)))
         return {cached:cached?.value || cached?.check || {executionId:t.executionId,result:"已就绪"}};
       if (step==="评审" && s.returned("评审").length>=s.allowance("评审") || step==="复测" && s.returned("复测").length>=s.allowance("复测"))
@@ -90,18 +90,21 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
           await snapshot(t,t.worktree,j.sha!,join(dir,"snapshot-base.json"),"scenario",{deadline:Date.now()+t.config.snapshotTimeoutMin*60000});
           return {result:"成功"};
         case "释放":case "放弃":return locked(dir,current=>{
-          if (state(current,false).busy) throw new Error("窗口尚未停下");
-          const abandon=j.step==="放弃", present=existsSync(t.worktree);
+          const s=state(current,false), abandon=j.step==="放弃", present=existsSync(t.worktree);
+          if (s.busy || j.auto && !abandon && !t.after.length && (alive(s.window?.owner) || s.todo.length))
+            throw new Error("窗口尚未关闭或仍有待办");
           if (present) onBranch(t); else if (worktreeOf(t.repo,t.branch)) throw new Error("登记的工作区已移动，保留现场");
-          const dirty=present && !abandon && releaseChanges(t.worktree), value={executionId:t.executionId,released:!dirty || !dirty.length};
+          const dirty=present && !abandon ? releaseChanges(t.worktree) : [];
+          const value={executionId:t.executionId,released:!dirty.length,...(dirty.length && {files:dirty})};
           if (value.released) {
-            signalProcess(state(current,false).window?.owner);
+            // 已验证的自动收尾仍释放工作区，留下窗口供本人追加卡上没有的步骤。
+            if (!j.auto || abandon || !s.complete) signalProcess(s.window?.owner);
             clearCheck(t);
             if(present)gitText(t.repo,["worktree","remove",...(abandon?["--force"]:[]),t.worktree]);
           }
           return {result:"成功",value,check:b && {
             ...b.hashes,...span(Date.parse(j.at)),step:j.step!,commit:j.sha!,tree:b.tree,
-            result:value.released ? "已释放" : "保留",evidence:[],detail:dirty ? dirty.join("\n") : undefined
+            result:value.released ? "已释放" : "保留",evidence:[],detail:present && !abandon ? dirty.join("\n") : undefined
           }};
         });
         default:throw new Error("未知工具");

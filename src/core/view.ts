@@ -1,8 +1,9 @@
+import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { atomicWrite, readJson, jsonLines, writeJson, maybe } from "../infra/files.ts";
+import { atomicWrite, readJson, jsonLines, writeJson, iso, maybe } from "../infra/files.ts";
 import { idleSleep } from "../infra/idle-sleep.ts";
-import { state, resets, type CardState } from "./state.ts";
+import { state, resets, windowCommands, type CardState } from "./state.ts";
 import { Ledger, hasLedger, batchResult, type Entry, type Phase } from "./store.ts";
 import { binding, evidence } from "./inputs.ts";
 export const waitName=(r:Entry)=>r.wait==="轮数用完"
@@ -17,6 +18,7 @@ const stage:Partial<Record<string,Phase>>={准备:"准备中",收货:"开发中"
 export function phaseView(l:Ledger,s:CardState) {
   const {wait,stop,suspended,proofs,delivery}=s, working=s.running || s.queued;
   const released=s.side("释放")?.value?.released===true;
+  const lastResult=s.results.at(-1);
   let phase:Phase | "本人中止", detail:string | undefined;
   if (stop) phase=stop.result==="已放弃" && stop===l.last("停") ? "已放弃" : "已停止";
   else if (wait) phase="等你";
@@ -27,14 +29,12 @@ export function phaseView(l:Ledger,s:CardState) {
     if (step && phase!==`${step}中`) detail=`正在${step}`;
   } else {
     if (!s.ready) phase="准备中";
-    else if (!s.side("合入") && s.rows.findLast(r=>r.n>s.last && r.sha===s.sha && r.type==="合入" && r.intent)?.result==="失败") phase="合入失败";
+    else if (lastResult?.intent && lastResult.result==="失败")
+      phase=lastResult.check?.result==="推送结果不确定" ? "推送结果不确定" : `${lastResult.type}失败` as Phase;
     else if (s.done) {
-      const rollback=l.last("退回");
+      const rollback=l.last("退回"), latest=windowCommands.flatMap(([step])=>s.side(step) || []).sort((a,b)=>b.n-a.n)[0];
       if (rollback?.result==="成功" && rollback.n>(s.side("部署")?.n || 0)) phase="已退回";
-      else if (s.side("推送")) phase="已推送";
-      else if (s.side("部署")) phase="已部署";
-      else if (s.side("合入")) phase="已合入";
-      else phase="完成";
+      else phase=latest ? `已${latest.type}` as Phase : "完成";
     } else if (!s.todo.length && proofs?.verified) phase="收尾中";
     else if (!s.todo.length && delivery && !proofs?.review) phase="已交付";
     else phase="开发中";
@@ -96,26 +96,35 @@ export function report(l:Ledger,verbose=false) {
   });
   return {...status,ledger:{
     decisions:rows.filter(r=>r.rule!==undefined).map(r=>({at:r.at,rule:r.rule,step:r.step,text:r.text})),
+    retainedFiles:s.side("释放")?.value?.files || [],
     waiting:wait ? {reason:wait.wait,detail:wait.text,options} : null,audit,recovery:recovery(rows)
   }};
 }
 const recovery=(rows:Entry[])=>({retries:rows.filter(r=>r.retry && (r.type==="开始" || r.type==="发回")).length, receipts:rows.filter(r=>r.type==="提交").length,
   reformats:rows.flatMap(r=>r.check?.evidence || []).filter(f=>f.includes("重排原文")).length,
   unstable:rows.filter(r=>r.flaky).length,triage:rows.filter(r=>r.type==="分诊").map(r=>r.result)});
-export function publish(l:Ledger) {
-  const s=report(l),{dir}=l, lines=(name:string,rows:unknown[])=>atomicWrite(join(dir,name),rows.map(r=>JSON.stringify(r)+"\n").join(""));
-  writeJson(join(dir,"task.json"),l.task);
-  lines("checks.jsonl",l.checks);
-  for (const [type,file] of [["答复","answers.jsonl"],["窗口原话","窗口原话.jsonl"]]) {
-    const records=l.rows.filter(r=>r.type===type).map(({at,text})=>({at,text,...(type==="窗口原话" && {source:"pi-tui"})}));
-    if (records.length) lines(file,records);
+export function publish(l:Ledger,checkedAt?:number) {
+  const s=report(l),{dir}=l, file=join(dir,"status.json");
+  if (checkedAt!==undefined && s.state==="working") s.updatedAt=iso(checkedAt);
+  const previous=checkedAt===undefined ? undefined : maybe(()=>readJson<typeof s>(file));
+  if (previous?.seq!==s.seq || previous.state!==s.state || previous.loop?.phase!==s.loop.phase
+      || !["task.json","checks.jsonl","summary.md"].every(name=>existsSync(join(dir,name)))) {
+    const lines=(name:string,rows:unknown[])=>atomicWrite(join(dir,name),rows.map(r=>JSON.stringify(r)+"\n").join(""));
+    writeJson(join(dir,"task.json"),l.task);
+    lines("checks.jsonl",l.checks);
+    for (const [type,name] of [["答复","answers.jsonl"],["窗口原话","窗口原话.jsonl"]]) {
+      const records=l.rows.filter(r=>r.type===type).map(({at,text})=>({at,text,...(type==="窗口原话" && {source:"pi-tui"})}));
+      if (records.length) lines(name,records);
+    }
+    const minor=l.rows.flatMap(r=>r.type==="评审" && r.value?.minor && r.value.minor!=="无" ? [r.value.minor] : []);
+    const summary=[`# ${s.executionId}`,`${s.loop.phase}：${s.message}`, ...l.checks.map(c=>`- ${c.step} / ${c.result} · ${(c.durationMs/1000).toFixed(2)}s`),
+      ...(minor.length ? ["## 小问题",...minor] : []),
+      ...(l.task.config.notifyAutoSummary ? ["自动处理："+JSON.stringify(recovery(l.rows))] : [])];
+    if (s.state==="completed" && l.task.config.notifyAutoSummary) maybe(()=>batchResult(l.task,
+      ["",`## ${l.task.executionId} · ${s.loop.commit}`,s.message,summary.at(-1)!],`<!-- dev-loop:${l.task.executionId}:${s.loop.commit}:${s.loop.phase} -->`));
+    atomicWrite(join(dir,"summary.md"),summary.join("\n\n")+"\n");
   }
-  const summary=[`# ${s.executionId}`,`${s.loop.phase}：${s.message}`, ...l.checks.map(c=>`- ${c.step} / ${c.result} · ${(c.durationMs/1000).toFixed(2)}s`),
-    ...(l.task.config.notifyAutoSummary ? ["自动处理："+JSON.stringify(recovery(l.rows))] : [])];
-  if (s.state==="completed" && l.task.config.notifyAutoSummary) maybe(()=>batchResult(l.task,
-    ["",`## ${l.task.executionId} · ${s.loop.commit}`,s.message,summary.at(-1)!],`<!-- dev-loop:${l.task.executionId}:${s.loop.commit}:${s.loop.phase} -->`));
-  atomicWrite(join(dir,"summary.md"),summary.join("\n\n")+"\n");
-  writeJson(join(dir,"status.json"),s);
+  writeJson(file,s);
   idleSleep(dir,s.state==="working" && s.message!=="本人中止，等本人说话",l.task.config.tickIntervalSec);
   return s;
 }

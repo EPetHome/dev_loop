@@ -47,7 +47,7 @@ export async function merge(l:Ledger,j:Entry,lockFd:number):Promise<Outcome> {
 export function recoverWindowMerge(l:Ledger,j:Entry):Outcome {
   const pending=l.rows.findLast(r=>r.type==="合入待确认" && r.ref===j.n && r.intent===j.intent && r.sha===j.sha && r.key===j.key);
   const outcome=pending?.value as Outcome|undefined, tip=outcome?.value?.devAfter;
-  const failed:Outcome={result:"失败",kind:"环境",text:"合入工具中断，未确认本次合入；若需重试，请重新在窗口说「合入」。"};
+  const failed:Outcome={result:"失败",kind:"环境",text:"合入工具中断，未确认本次合入。"};
   // 不等锁：取不到就留到下次 tick，不能在旧 Git 仍持锁时落结论。
   if (!tip) return failed;
   return withLock(projectFile(dirname(l.dir),l.task.repo,"operations"),()=>

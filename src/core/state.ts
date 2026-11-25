@@ -19,13 +19,20 @@ export const projectedStop = (l:Ledger):Entry|undefined => {
   const stop=l.last("停"); if (stop && (stop.result==="已放弃" || stop.n>(l.last("续跑")?.n || 0))) return stop;
   return l.open.deps?.flatMap(id=>{ const dir=join(l.dir,"..",id); return hasLedger(dir) ? [projectedStop(new Ledger(dir))] : []; }).find(Boolean);
 };
+export const windowCommands=[
+  ["合入",["合入"],"合入本地 dev"],
+  ["部署",["部署","合入、部署","合入并部署","合入部署","合入和部署"],"未合入先合入，再部署最后收货版本"],
+  ["推送",["推送","合入、推送","合入并推送"],"未合入先合入，再推送到 origin/dev"]
+] as const;
+export const windowStep=(text?:string)=>windowCommands.find(([,words])=>words.some(word=>word===text?.trim()))?.[0];
+export const noticeType=(r:Entry)=>r.type==="合入" ? "合入送达" : "收尾送达";
 const siblings=(l:Ledger,ids:string[])=>ids.map(id=>maybe(()=>new Ledger(join(l.dir,"..",id))));
 export const batchPresent=(l:Ledger)=>siblings(l,l.open.batch || []).every(Boolean);
 export function batchReady(l:Ledger) {
   const before=(l.open.batch || []).slice(0,l.open.batch?.indexOf(l.task.executionId) ?? 0);
   const peers=siblings(l,before).flatMap(p=>p ? [state(p)] : []);
   // 已完成的手动收尾窗口仍可接收原话，但不占开发名额。
-  return peers.filter(p=>p.done ? p.t.after.length>0 && p.windowLive : p.windowLive || !p.stop).length<(l.open.limit || 1)
+  return peers.filter(p=>p.done ? !p.complete && p.t.after.length>0 && p.windowLive : p.windowLive || !p.stop).length<(l.open.limit || 1)
     && siblings(l,l.open.deps || []).every(p=>p && state(p).side("合入"));
 }
 export function state(l:Ledger, evaluate=true) {
@@ -42,11 +49,14 @@ export function state(l:Ledger, evaluate=true) {
     sent=rows.filter(r=>r.type==="送达" && r.ref===window?.n), sentIds=new Set(sent.flatMap(r=>r.sent || []));
   const undelivered=todo.filter(r=>!sentIds.has(r.n)), starts=pendingStarts(l);
   const running=starts.find(r=>r.step!=="收货" && (r.step==="合入" && r.intent || alive(r.owner)));
-  const notified=new Set(rows.filter(r=>r.type==="合入送达").map(r=>r.ref));
-  const mergeNotices=rows.filter(r=>r.type==="合入" && r.intent && !notified.has(r.n));
+  const intents=rows.filter(r=>complete && r.n>complete.n && r.sha===sha && ["合入意图","部署意图","推送意图"].includes(r.type));
+  const results=rows.filter(r=>r.sha===sha && (r.type==="没部署" || windowCommands.some(([step])=>r.type===step)
+    && (r.intent || complete && r.n>complete.n && t.after.includes(r.type))));
+  const notified=new Set(rows.filter(r=>r.type==="合入送达" || r.type==="收尾送达").map(r=>r.ref));
+  const notices=results.filter(r=>!notified.has(r.n));
   const schedule=rows.findLast(r=>r.type==="调度" && r.owner),
     queued=schedule?.owner && !rows.some(r=>r.type==="开始" && r.source===schedule.n
-      || r.type==="合入" && r.intent && r.ref===schedule.n) && alive(schedule.owner) ? schedule : undefined;
+      || r.type===schedule.step && r.intent && r.ref===schedule.n) && alive(schedule.owner) ? schedule : undefined;
   const side=(step:string)=>rows.findLast(r=>r.type===step && r.sha===sha && success(r) && (r.key===key || step==="释放"));
   const returned=(step:Step)=>rows.filter(r=>r.type==="发回" && r.step===step && r.count===1);
   const levels={复测:t.limits.测试,评审:t.limits.开发评审,部署:t.limits.部署},
@@ -55,7 +65,7 @@ export function state(l:Ledger, evaluate=true) {
     || !t.after.length && proofs?.test?.check?.result==="没验证" && proofs.review?.check?.result==="通过" && !proofs.review.blocker)
     && t.after.every(step=>side(step)) && (!t.after.length || !!side("释放"));
   return {t,rows,delivery,sha,key,b,proofs,ready,wait,stop,window,windowEvent,windowLive,busy,settled,suspended,
-    todo,undelivered,sent,starts,running,queued,side,returned,allowance,done,last,complete,mergeNotices};
+    todo,undelivered,sent,starts,running,queued,side,returned,allowance,done,last,complete,intents,results,notices};
 }
 export type CardState = ReturnType<typeof state>;
 export const returnedMessage=(s:CardState,step:"复测"|"评审"|"部署",raw:string)=>{
