@@ -43,7 +43,7 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
       if (l.rows.findLast(r=>r.type==="窗口" && r.status==="开")?.n!==window || projectedStop(l)) return;
       const s=data.type==="窗口原话" ? state(l,false) : undefined;
       l.add({type:"窗口",ref:window,...data});
-      return s && (s.side("释放")?.value?.released || s.complete && !s.wait && !s.suspended && !s.todo.length && windowStep(data.text));
+      return s && (s.side("释放")?.value?.released || s.finishFrom && !s.wait && !s.question && !s.suspended && !s.todo.length && windowStep(data.text));
     });
     wake(dir,env);
     if (handled) return {action:"handled"};
@@ -62,7 +62,7 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
         if (s.stop) {ctx.shutdown?.(); return;}
         if (s.window?.n!==window) return;
         const entries=s.undelivered;
-        const receiptWindow=s.complete && !s.todo.length;
+        const receiptWindow=s.finishFrom && !s.todo.length;
         const opening=!s.sent.length && !receiptWindow && env.LOOP_OPENING;
         if (!sending && !s.busy && !s.wait && !s.suspended && (!s.running || s.running.step==="开窗口") && ctx.isIdle?.()!==false && (opening || entries.length)) {
           sending=true;

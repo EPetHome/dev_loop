@@ -25,11 +25,12 @@ test("部署 · 绑最后收货 SHA、隔离检出、前后快照、重复不部
   assert.equal(readFileSync(join(r.evidenceDir,"snapshot-after.json"),"utf8").trim(),'{"good":true}');assert(!f.git("worktree","list").includes("dev-loop-check-"));
   assert.deepEqual(await f.call(["部署",x.executionId]),r);assert.equal((await f.call(["退回",x.executionId])).result,"已退回");assert.equal(f.git("rev-parse","dev"),x.baseCommit);
 });
-for (const good of [true,false]) test(`部署 · 探活失败，回退${good?"成功退开发":"失败只等本人"}`,async t=>{
+for (const good of [true,false]) test(`部署 · 合入后探活失败，回退${good?"成功":"失败"}均保留现场、不发回开发`,async t=>{
   const f=project(t,"exit 1",good?"exit 0":"exit 1",["开发评审","测试","合入","部署"]),x=await f.prepare();write(join(x.worktree,"src/app.txt"),"deployed version\n");await deliverAndSettle(x.dir);
   const l=await f.pump(x.dir,l=>!!l.last("发回") || !!state(l).wait);
   assert.equal(l.last("部署")!.check!.result,good?"部署失败，已回退":"部署失败，回退也失败");
-  assert.equal(state(l).returned("部署").length,good?1:0);assert.equal(state(l).wait?.wait,good?undefined:"环境修不好");
+  assert.equal(l.last("合入")?.result,"成功");assert.equal(l.last("发回"),undefined);
+  assert.equal(state(l).wait?.wait,"环境修不好");
 });
 
 for (const stopped of [false,true]) test(`R2-4 · 部分发布后杀 worker${stopped ? "并停止" : ""}，接管先用原证据回退`,async t=>{

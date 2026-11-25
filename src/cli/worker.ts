@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { locked, Ledger, LoopError, type Step, type Job, type Entry, type Outcome } from "../core/store.ts";
 import { state, success, batchReady, batchPresent, online, pendingDeploy } from "../core/state.ts";
 import { publish } from "../core/view.ts";
-import { binding, devRef, requireGate } from "../core/inputs.ts";
+import { binding, devRef, mergedBinding, requireGate } from "../core/inputs.ts";
 import { candidate, onBranch, receive } from "../core/receive.ts";
 import { check, prepare, triage } from "../core/checks.ts";
 import { snapshot } from "../core/snapshot.ts";
@@ -20,7 +20,8 @@ import { projectFile } from "../infra/project.ts";
 import { clearCheck } from "../core/run.ts";
 const finishes=["合入","部署","推送","释放","退回"], checkedSteps=["复测","评审",...finishes];
 export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:number,accept?:string) {
-  let start:Entry|undefined, b:ReturnType<typeof binding>|undefined;
+  let start:Entry|undefined, input:ReturnType<typeof binding>|undefined;
+  let b:Pick<NonNullable<typeof input>,"key"|"hashes"|"tree">|undefined;
   const finish=(l:Ledger,j:Entry,o:Outcome) => {
     const check=o.check && {...b?.hashes,promptHash:b?.hashes.promptHash || "",acceptanceHash:b?.hashes.acceptanceHash || "",
       ...o.check,tree:o.check.tree || tree(l.task.repo,o.check.commit)};
@@ -41,6 +42,7 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
         if (["开窗口","准备"].includes(step) && (!batchPresent(l) || !batchReady(l))) throw new InputError("等待同批前置卡或窗口名额");
         if (step!=="准备" && step!=="放弃" && !s.ready) throw new InputError("工作区尚未准备好");
         if (s.side("释放")?.value?.released && ["收货","开窗口"].includes(step)) throw new InputError("工作区已释放");
+        if (s.merged && ["复测","评审","开窗口","分诊"].includes(step)) throw new InputError("本次收货已合入，不再安排开发检查");
         const old=step==="退回" ? l.rows.findLast(r=>r.type==="部署" && r.result==="成功")?.sha : undefined;
         sha=step==="准备" ? l.last("准备好")?.sha || t.baseCommit || commitOf(t.repo,"refs/heads/"+t.base)
           : step==="收货" ? candidate(l).sha : j.sha || old || s.sha;
@@ -48,11 +50,12 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
         if (!repair && checkedSteps.includes(step)) {
           if (step!=="退回" && sha!==s.sha || job.target && commitOf(t.repo,job.target)!==sha) throw new InputError("目标已变化：当前收货为 "+s.sha);
           // 窗口意图只针对已收货的 SHA，不等待新的 Pi 对话结束。
-          if (!intent && (s.busy || s.settled?.ending && s.settled.ending!=="stop" && s.settled.n>s.last && !accept && !s.proofs?.accepted))
+          if (!s.merged && !intent && (s.busy || s.settled?.ending && s.settled.ending!=="stop" && s.settled.n>s.last && !accept && !s.proofs?.accepted))
             throw new InputError("等待开发窗口正常停下");
-          if (!s.delivery) throw new InputError("没有交付记录"); b=binding(l,sha);
+          if (!s.delivery) throw new InputError("没有交付记录");
+          b=(sha===s.sha && mergedBinding(l,sha)) || (input=binding(l,sha));
           if (j.key && j.key!==b.key) throw new InputError("检查输入已变化，重新调度");
-          if (accept && !s.proofs?.verified && !s.proofs?.accepted) l.add({type:"接受未验证",sha,key:b.key,text:accept});
+          if (accept && !s.merged && !s.proofs?.verified && !s.proofs?.accepted) l.add({type:"接受未验证",sha,key:b.key,text:accept});
           if (finishes.includes(step) && step!=="退回") requireGate(l,sha);
         }
       } catch(e) {
@@ -60,7 +63,8 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
         throw e;
       }
       const key=b?.key || j.key || "";
-      const cached=l.rows.findLast(r=>r.type===step && r.sha===sha && r.key===key && success(r));
+      const cached=s.merged && sha===s.sha && finishes.includes(step) ? s.side(step)
+        : l.rows.findLast(r=>r.type===step && r.sha===sha && r.key===key && success(r));
       if (!repair && (step==="准备" && s.ready || step==="开窗口" && s.windowLive && !j.file || cached && !["开窗口","退回","分诊","收货"].includes(step)))
         return {cached:cached?.value || cached?.check || {executionId:t.executionId,result:"已就绪"}};
       if (step==="评审" && s.returned("评审").length>=s.allowance("评审") || step==="复测" && s.returned("复测").length>=s.allowance("复测"))
@@ -84,7 +88,7 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
     const l=claim.ledger,j=start!,t=l.task; process.env.LOOP_JOB=String(j.n);
     const run=async (lockFd?:number):Promise<Outcome>=>{
       switch (j.step) {
-        case "准备":return prepare(l,j); case "开窗口":return openWindow(l,j); case "复测":case "评审":return check(l,j,b!);
+        case "准备":return prepare(l,j); case "开窗口":return openWindow(l,j); case "复测":case "评审":return check(l,j,input!);
         case "分诊":return triage(l,j); case "合入":return merge(l,j,lockFd!); case "部署":case "退回":return deploy(l,j); case "推送":return push(l,j);
         case "陪跑":
           await snapshot(t,t.worktree,j.sha!,join(dir,"snapshot-base.json"),"scenario",{deadline:Date.now()+t.config.snapshotTimeoutMin*60000});

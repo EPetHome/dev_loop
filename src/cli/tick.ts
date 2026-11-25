@@ -12,7 +12,7 @@ import { newContext } from "../hosts/launch.ts";
 import { recoverWindowMerge } from "../steps/merge.ts";
 const circle="⓪①②③④⑤⑥⑦⑧";
 export function decide(l:Ledger,now=Date.now()) {
-  const s=state(l), {rows,t,ready,wait,stop,settled,sha,key,proofs,complete}=s;
+  const s=state(l), {rows,t,ready,wait,stop,settled,sha,key,proofs,complete,finishFrom,merged}=s;
   type Decision=Omit<Entry,"n"|"at"> & {job?:Partial<Job> & {step:Step}};
   const say=(rule:number,text:string,data:Partial<Decision>={}):Decision=>({type:"调度",rule,text,...data});
   const tool=(rule:number,step:Step,options:Partial<Job>={})=>say(rule,"启动"+step,{step,job:{step,sha,key,auto:true,...options}});
@@ -26,10 +26,10 @@ export function decide(l:Ledger,now=Date.now()) {
   if (!batchPresent(l)) return;
   if (stop) return stop===l.last("停") && stop.result==="已放弃" && !rows.some(r=>r.type==="放弃" && success(r)) && !s.running && !s.queued
     ? tool(2,"放弃") : undefined;
-  if (wait) return say(1,"等待："+wait.wait);
+  if (wait) return wait.type==="疑问" ? hold(1,"需求疑问",wait.text!,{ref:wait.n}) : say(1,"等待："+wait.wait);
   const closed=s.windowEvent?.status==="断", reopenNotice=s.notices.some(r=>r.intent) && !closed && !s.side("释放")?.value?.released;
-  if (complete && (!complete.key || complete.key===key) && ready && s.delivery && !s.todo.length && !s.running && !s.queued && !s.suspended) {
-    const merged=s.side("合入"), {intents}=s;
+  if (finishFrom && (merged || !finishFrom.key || finishFrom.key===key) && ready && s.delivery && !s.todo.length && !s.running && !s.queued && !s.suspended) {
+    const {intents}=s;
     for (const intent of intents) {
       const goal=intent.step!; if (s.side(goal)) continue;
       const step=merged ? goal : "合入";
@@ -38,17 +38,17 @@ export function decide(l:Ledger,now=Date.now()) {
       if (step==="部署" && (!cfg?.cmd || !cfg.check || !cfg.rollback)) return say(8,"没部署：这个项目没有登记部署脚本",{
         type:"没部署",sha,key,intent:intent.n
       });
-      return tool(8,step,{intent:intent.n,key:intent.key || ""});
+      return tool(8,step,{intent:intent.n,key:merged ? key : intent.key || ""});
     }
     // 这句话可能解开疑问或 Esc 中止，但不能追认为放行意图。
-    for (const [i,quote] of rows.entries()) if (quote.n>complete.n && quote.type==="窗口原话") {
+    for (const [i,quote] of rows.entries()) if (quote.n>finishFrom.n && quote.type==="窗口原话") {
       const step=windowStep(quote.text);
       if (!step || t.after.includes(step) || s.side(step) || intents.some(r=>r.text?.trim()===quote.text?.trim())) continue;
       const before=rows.slice(0,i);
-      if (!waiting(before) && !windowSuspended(before)) return say(8,quote.text!,{type:step+"意图",step,ref:quote.n,sha,key:complete.key || ""});
+      if (!waiting(before) && !windowSuspended(before)) return say(8,quote.text!,{type:step+"意图",step,ref:quote.n,sha,key:merged ? key : finishFrom.key || ""});
     }
     if (!t.after.length && merged && intents.length && intents.every(r=>s.side(r.step!)) && !s.side("释放")
-        && !alive(s.window?.owner) && !reopenNotice) return tool(8,"释放");
+        && !alive(s.window?.owner)) return tool(8,"释放");
   }
   if (s.running || s.queued || s.busy || s.suspended) return say(2,s.suspended ? "本人中止，等本人说话" : s.busy ? "窗口忙" : "已有工具在跑");
   if ((!ready || !s.windowLive && s.todo.length) && !batchReady(l)) return say(0,"等待同批前置卡或窗口名额");
@@ -65,7 +65,9 @@ export function decide(l:Ledger,now=Date.now()) {
   };
   const attempt=(rule:number,step:Step,extra:Partial<Job>={},failure=lastEnd(step,extra.key ?? key,extra.target)):Decision=>{
     if (!failure?.kind) return tool(rule,step,extra);
-    const how=tri(failure)?.result; if (failure.kind==="环境") return hold(rule,"环境修不好",failure.text || step+"失败",{step});
+    if (failure.kind==="环境" || merged && !["重试","超时"].includes(failure.kind))
+      return hold(rule,"环境修不好",failure.text || step+"失败",{step});
+    const how=merged ? undefined : tri(failure)?.result;
     if (failure.kind==="未知" && !how) return attempt(rule,"分诊",{target:String(failure.n),key:""});
     if (how==="等本人") return hold(rule,"需求疑问",failure.text || "分诊不能确认原因",{step});
     if (how==="发回") return say(rule,failure.text || "请修复",{type:"发回",step,todo:failure.text || "请修复后交付",ref:failure.n});
@@ -74,9 +76,24 @@ export function decide(l:Ledger,now=Date.now()) {
       && (!extra.target || r.target===extra.target)).length;
     return retry(rule,step,failure,n,()=>tool(rule,step,{...extra,retry:true}));
   };
+  const returned=(r:Entry)=>rows.some(e=>e.type==="发回" && e.ref===r.n);
+  const finish=()=>{
+    for (const step of [...t.after,...(t.after.length ? ["释放"] : [])] as Step[]) {
+      if (s.side(step)) continue;
+      const failure=lastEnd(step);
+      if (!merged && failure?.kind==="冲突") {
+        if (returned(failure)) return;
+        if (rows.filter(r=>r.type==="发回" && r.step==="合入" && r.n>cutoff).length>=cfg.retry.times) return hold(8,"开发推不动",failure.text || "反复合入冲突",{step});
+        return say(8,"合入冲突发回，不扣轮数",{type:"发回",step,ref:failure.n,todo:failure.text+"\n将 dev 合入任务分支，解决冲突后重新交付。"});
+      }
+      return attempt(8,step);
+    }
+  };
+  // 合入成功终止此收货的开发检查链；只补收尾，不因旧待办或断线重开。
+  if (merged) return finish();
   if (!ready) return attempt(0,"准备",{key:""});
   const devFault=settled && settled.ending!=="stop" && !settled.aborted && settled.n>cutoff && settled.n>=(s.window?.n || 0);
-  const pending=s.todo.length>0, workPending=s.todo.some(r=>r.step!=="开窗口"), returned=(r:Entry)=>rows.some(e=>e.type==="发回" && e.ref===r.n);
+  const pending=s.todo.length>0, workPending=s.todo.some(r=>r.step!=="开窗口");
   const rotate=(settled?.n || 0)>(s.window?.n || 0) && (newContext(settled) || (settled?.context || 0)>=cfg.newSessionAtContext);
   if ((pending || devFault && !(complete && closed) || !s.windowLive && (s.windowEvent?.status==="忙" || reopenNotice))
       && !s.side("释放")?.value?.released && (!s.windowLive || rotate))
@@ -109,7 +126,7 @@ export function decide(l:Ledger,now=Date.now()) {
   if (!proofs?.accepted && (devFault || settled && !["stop","aborted"].includes(settled.ending || "") && settled.n>=(s.window?.n || 0))) return;
   if (!s.delivery || workPending) return;
   if (!s.b) return hold(6,"环境修不好","无法读取本次复测与评审的输入",{step:"复测"});
-  const {test,review,verified,accepted}=proofs!, product=(r:Entry,step:"复测"|"评审"|"部署")=>{
+  const {test,review,verified,accepted}=proofs!, product=(r:Entry,step:"复测"|"评审")=>{
     if (returned(r)) return;
     const items=r.value?.items || [], raw=r.text || (items.length ? "评审必修：\n"+items.join("\n") : "按检查原文修复后交付");
     return say(8,raw,{type:"发回",ref:r.n,step,count:1,value:{items},todo:raw,
@@ -125,16 +142,7 @@ export function decide(l:Ledger,now=Date.now()) {
     if (!verified) return t.after.length ? hold(8,"需求疑问","复测未验证，不能自动收尾；须有真实复测通过或本人接受未验证") : undefined;
   }
   if (verified && !rows.some(r=>r.type==="完成" && r.sha===sha && r.key===key)) return say(8,"复测与评审通过",{type:"完成",sha,key,boundTree:s.b.tree});
-  for (const step of [...t.after,...(t.after.length ? ["释放"] : [])] as Step[]) {
-    if (s.side(step)) continue;
-    const failure=lastEnd(step); if (failure?.kind==="产品" && step==="部署") return product(failure,"部署");
-    if (failure?.kind==="冲突") {
-      if (returned(failure)) return;
-      if (rows.filter(r=>r.type==="发回" && r.step==="合入" && r.n>cutoff).length>=cfg.retry.times) return hold(8,"开发推不动",failure.text || "反复合入冲突",{step});
-      return say(8,"合入冲突发回，不扣轮数",{type:"发回",step,ref:failure.n,todo:failure.text+"\n将 dev 合入任务分支，解决冲突后重新交付。"});
-    }
-    return attempt(8,step);
-  }
+  return finish();
 }
 function receiptArgs(rows:Entry[],result:Entry) {const s=rows.find(r=>r.n===result.ref);return {note:s?.note,images:s?.images};}
 export function tick(target?:string,root=tasksRoot(),now=Date.now(),env=process.env) {

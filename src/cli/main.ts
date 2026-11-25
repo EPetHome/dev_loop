@@ -86,8 +86,9 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
       signalProcess(s.window?.owner); return publish(l);
     }
     if (s.stop?.result==="已放弃" || s.side("释放")?.value?.released) throw new InputError("工作区已释放或放弃");
-    if (command==="提问") {l.add({type:"疑问",wait:"需求疑问",text:words || target});return {executionId,status:publish(l)};}
-    if (command==="答复" && !s.wait && !s.suspended && !s.rows.some(r=>r.type==="答复" && r.n>s.last)) throw new InputError("答复只在等本人或本人中止时接收");
+    if (command==="提问") {l.add({type:"疑问",text:words || target});return {executionId,status:publish(l)};}
+    if (command==="答复" && !s.question && !s.wait && !s.suspended && !s.rows.some(r=>r.type==="答复" && r.n>s.last))
+      throw new InputError("答复只在有疑问、等本人或本人中止时接收");
     const add=command==="加轮" ? Number(files[1]) : s.wait?.wait==="轮数用完" ? 1 : 0;
     if (command==="加轮" && (!Number.isSafeInteger(add) || add<1 || s.wait?.wait!=="轮数用完")) throw new InputError("仅在轮数用完时指定正整数加轮");
     if (add) l.add({type:"加轮",level:s.wait!.level,count:add,text:words || `${command} ${add}`});

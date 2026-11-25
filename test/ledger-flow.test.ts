@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { fixture, until, write, sq, MUST, PASS, getJson, ROOT, NODE, writeFixtureScript } from "./helpers.ts";
+import { changedPromptRunner, fixture, until, write, sq, MUST, PASS, getJson, ROOT, NODE, writeFixtureScript } from "./helpers.ts";
 import { Ledger, locked, PHASES, type Task } from "../src/core/store.ts";
 import { alive } from "../src/infra/exec.ts";
 import { jsonLines } from "../src/infra/files.ts";
@@ -218,7 +218,7 @@ test("N4 返修 1 · 同批下一卡开窗后，已完成卡仍可在原 Pi 窗�
   assert.equal(stat(new Ledger(bdir)).window?.n,stat(next).window?.n);
 });
 
-test("N4 返修 3 · Pi 在结论前崩窗，重开原会话补发一条合入说明",async t=>{
+test("N4 返修 3 · 未成功合入时 Pi 在结论前崩窗，重开原会话补发一条失败说明",async t=>{
   const f=fixture(t);f.env.TEST_WINDOW_UI="yes";
   // 新窗保存说明后、登记已送达前再杀一次 Pi，检查会话去重而不靠进程内游标。
   const interrupted=join(f.base,"notice-before-ack"), shim=write(join(f.base,"kill-before-notice-ack.mjs"),`
@@ -234,26 +234,152 @@ fs.appendFileSync=(path,data,...opts)=>{
   const x=await open(f), old=stat(new Ledger(x.dir)).window!;
   change(x);await deliver(f,x);await control(x,{type:"settle"});
   await f.pump(x.dir,l=>!!l.last("完成"));
+  write(join(f.repo,"src/app.txt"),"未提交的 dev 修改\n"); // 用 Git 拒绝快进保留未合入的回执恢复路径。
   await control(x,{type:"input",text:"合入"});
   process.kill(old.owner!.pid,"SIGKILL");
   const merged=await f.pump(x.dir,l=>!!l.last("合入"));
   assert.equal(stat(merged).windowLive,false);
   assert.deepEqual(mergeNotices(x),[]);
-  const result=merged.last("合入")!, tip=result.value.devAfter;
+  const result=merged.last("合入")!;
+  assert.equal(result.result,"失败");
   const reopenedAfterResult=(l:Ledger)=>l.rows.find(r=>r.type==="窗口" && r.status==="开" && r.n>result.n);
   const reopened=reopenedAfterResult(await f.pump(x.dir,l=>!!reopenedAfterResult(l)))!;
   assert.equal(reopened.file,old.file);
   const notices=await until(x.dir,()=>mergeNotices(x),rows=>rows.length>0);
   assert.deepEqual(notices.map(n=>[n.pid,n.triggerTurn]),[[reopened.owner!.pid,false]]);
-  assert.match(notices[0].content,new RegExp(tip));
+  assert(notices[0].content.includes(result.text!));
   await until(x.dir,()=>readFileSync(interrupted,"utf8"),pid=>Number(pid)===reopened.owner!.pid);
   const acknowledged=await f.pump(x.dir,l=>l.last("合入送达")?.ref===result.n);
   const last=stat(acknowledged).window!;
   assert(last.n>reopened.n);
   assert.equal(last.file,old.file);
   assert.equal(acknowledged.last("合入送达")?.source,last.n);
-  await until(x.dir,()=>titleOf(x,last.owner!.pid),s=>s.startsWith("【已合入】"));
+  await until(x.dir,()=>titleOf(x,last.owner!.pid),s=>s.startsWith("【合入失败】"));
   assert.equal(mergeNotices(x).length,1);
+});
+
+test("N6 · 同窗合入后的原版本收尾", async t => {
+  const f = fixture(t, {config: {deploy: {cmd: "deploy.sh", check: "check.sh", rollback: "rollback.sh"}}});
+  for (const file of ["deploy", "check", "rollback"])
+    writeFixtureScript(join(f.repo, file + ".sh"), "sh", 'printf "%s" "$LOOP_DEPLOY_COMMIT" > "$LOOP_EVIDENCE_DIR/' + file + '"\n');
+  f.git("add", "."); f.git("commit", "-m", "temporary deployment doubles");
+  f.env.TEST_WINDOW_UI = "yes";
+  const x = await open(f), window = stat(new Ledger(x.dir)).window!;
+  change(x); const {commit} = await deliver(f, x); await control(x, {type: "settle"});
+  await f.pump(x.dir, l => !!l.last("完成"));
+  await control(x, {type: "input", text: "合入"});
+  const first = (await f.pump(x.dir, l => !!l.last("合入"))).last("合入")!;
+  assert.equal(first.result, "成功");
+  assert.equal(f.git("rev-parse", "dev^2"), commit);
+  await until(x.dir, () => mergeNotices(x), rows => rows.some(n => n.content.includes(first.value.devAfter)));
+
+  const run = changedPromptRunner(f);
+  const pulse = async (x: Task) => assert.deepEqual((await run(["tick", x.executionId])).errors, []);
+  const card = write(join(f.repo, "peer.json"), JSON.stringify({...f.raw, name: "peer", flow: [...f.raw.flow, "合入"]}));
+  const peer = await f.call(["启动", card]);
+  await f.call(["准备", peer.executionId]);
+  const y = new Ledger(peer.taskDir).task;
+  write(join(y.worktree, "src/peer.txt"), "other card\n"); const other = await deliver(f, y);
+  const l = await f.pump(y.dir, l => !!l.last("合入"), {pulse: () => pulse(y)});
+  assert.equal(l.last("合入")?.result, "成功");
+  assert.equal(f.git("rev-parse", "dev^2"), other.commit);
+  assert.equal(f.git("rev-parse", "dev^1"), first.value.devAfter);
+
+  const unwanted = () => new Ledger(x.dir).rows.filter(r => r.n > first.n && (r.type === "发回" ||
+    (r.type === "开始" || r.type === "调度") && ["复测", "评审", "开窗口"].includes(r.step || "")));
+  await t.test("N6 A1 · 改评审提示词、另一卡合入后，三次 tick 仍是已合入", async () => {
+    for (let i = 0; i < 3; i++) await pulse(x);
+    assert.deepEqual(unwanted().map(r => r.text || r.step), []);
+    const query = (await run(["查询", x.executionId])).executions[0];
+    assert.equal(query.loop.phase, "已合入"); assert.equal(query.loop.retest.stale, false);
+  });
+  await t.test("N6 A2 · 原窗口追加部署，直接部署原收货并回显", async () => {
+    await control(x, {type: "input", text: "部署"});
+    const book = await f.pump(x.dir, l => !!l.last("部署") || unwanted().length > 0, {pulse: () => pulse(x)});
+    const result = book.last("部署");
+    assert.equal(result?.result, "成功", `未直接部署；之后的记录：${unwanted().map(r => r.text || r.step).join("、")}`);
+    assert.equal(readFileSync(join(result!.value.evidenceDir, "deploy"), "utf8"), commit);
+    const notices = await until(x.dir, () => mergeNotices(x), rows => rows.some(n => n.content === `已部署：${commit}`));
+    assert.deepEqual(notices.map(n => n.pid), [window.owner!.pid, window.owner!.pid]);
+    assert.deepEqual(unwanted(), []);
+  });
+});
+
+test("N6 · 开发提问与窗口忙闲投影", async t => {
+  const f = fixture(t); f.env.TEST_WINDOW_UI = "yes";
+  const x = await open(f), owner = stat(new Ledger(x.dir)).window!.owner!;
+  const ask = (text: string) => f.call(["提问", text], x.worktree, {LOOP_TASK_DIR: x.dir, LOOP_ROLE: "development"});
+  const answer = () => f.call(["答复", x.executionId, "--话", "保留旧入口"]);
+  const pulse = async () => assert.deepEqual((await f.call(["tick", x.executionId])).errors, []);
+  const projection = () => getJson(join(x.dir, "status.json"));
+  const question = "默认值取哪个？\n我先继续实现不受影响的功能。";
+  await t.test("N6 A5 · 忙窗提问只记疑问，PA 投影仍是 working", async () => {
+    const receipt = await ask(question);
+    await pulse();
+    assert.equal(receipt.status.state, "working");
+    assert.equal(projection().state, "working");
+    assert.equal(projection().loop.wait, null);
+    assert.deepEqual(projection().loop.facts.stops, []);
+    const query = await status(f, x);
+    assert.equal(query.message, "开发中·有疑问：" + question);
+    assert.equal(query.ledger.waiting, null);
+    await until(x.dir, () => titleOf(x, owner.pid), title => title.startsWith("【开发中·有疑问】"));
+    assert(!new Ledger(x.dir).last("等本人"));
+  });
+  await t.test("N6 A6 · 未交付闲下才等你，原因是需求疑问", async () => {
+    await control(x, {type: "settle"}); await pulse(); await pulse();
+    const query = await status(f, x), book = new Ledger(x.dir);
+    assert.equal(projection().state, "input_required"); assert.equal(query.loop.phase, "等你");
+    assert.equal(query.loop.wait, "需求疑问"); assert.equal(query.ledger.waiting.detail, question);
+    assert(!JSON.stringify(query).includes("停下没交付"));
+    assert.equal(query.loop.facts.stops.length, 1);
+    assert.deepEqual(book.rows.filter(r => r.type === "等本人").map(r => r.ref), [book.last("疑问")!.n]);
+    assert.equal(book.last("提醒"), undefined);
+  });
+  await answer(); await until(x.dir, () => stat(new Ledger(x.dir)).busy, Boolean);
+  await t.test("N6 A7 · 忙窗直接答复，疑问关闭且不产生等待记录", async () => {
+    const last = new Ledger(x.dir).rows.at(-1)!.n;
+    const question = "旧入口也要兼容吗？";
+    await ask(question); await pulse();
+    const reply = await answer();
+    assert.equal(reply.status.state, "working");
+    const query = await status(f, x);
+    assert.equal(query.loop.phase, "开发中"); assert.equal(query.ledger.waiting, null);
+    assert(!query.message.includes("有疑问"));
+    assert(!query.loop.facts.stops.some((r: {message: string}) => r.message === question));
+    assert(!new Ledger(x.dir).rows.some(r => r.n > last && (r.wait || r.text?.startsWith("等待："))));
+  });
+});
+
+for (const reused of [false, true]) test(`N6 A7 返修 · 忙窗答复后${reused ? "原样交付" : "交付新提交"}，空闲后答复送达一次再复测`, async t => {
+  const f = fixture(t), x = await open(f), followup = "保留旧入口，默认值不变。";
+  change(x); const first = await deliver(f, x);
+  await f.call(["提问", "旧入口和默认值怎么处理？"], x.worktree, {LOOP_TASK_DIR: x.dir, LOOP_ROLE: "development"});
+  const reply = await f.call(["答复", x.executionId, "--话", followup]);
+  assert.equal(reply.status.state, "working");
+  const book = new Ledger(x.dir), answer = book.last("答复")!, owner = stat(book).window!.owner!;
+  const messages = () => inbox(x).filter(r => r.content === "本人答复：" + followup);
+  if (!reused) change(x, "second delivery before the reply turn\n");
+  const next = await deliver(f, x);
+  assert.equal(next.reused, reused); assert.equal(next.commit === first.commit, reused);
+  assert(stat(new Ledger(x.dir)).busy);
+  assert.deepEqual(messages(), [], "忙时不应插入一轮答复");
+
+  await control(x, {type: "settle"});
+  const sent = (l: Ledger) => l.rows.filter(r => r.type === "送达" && r.sent?.includes(answer.n));
+  const delivered = await f.pump(x.dir, l => sent(l).length > 0 && stat(l).busy || !!l.last("复测"));
+  assert.deepEqual(messages().map(r => [r.pid, r.triggerTurn]), [[owner.pid, true]], "交付不能吞掉尚未进窗的答复");
+  assert.equal(delivered.last("复测"), undefined, "答复轮不能被复测抢先");
+  assert(stat(delivered).todo.some(r => r.n === answer.n), "忙窗收到答复不等于该轮已经处理完");
+
+  await control(x, {type: "settle", text: "已读答复，无需再改或再交付。"});
+  const done = await f.pump(x.dir, l => l.last("完成")?.sha === next.commit || !!stat(l).wait);
+  assert.equal(done.last("完成")?.sha, next.commit);
+  assert.deepEqual(stat(done).todo, []);
+  assert.equal(messages().length, 1);
+  assert.equal(sent(done).length, 1);
+  assert(!done.rows.some(r => r.wait || r.type === "等本人" || r.rule === 1));
+  assert.deepEqual((await status(f, x)).loop.facts.stops, []);
 });
 
 test("N5 A5 · flow 自动合入和释放后同窗补部署，重复原话和 tick 无副作用", async t => {
