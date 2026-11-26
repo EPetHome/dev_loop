@@ -31,8 +31,9 @@ const ctx=JSON.parse(buf.slice(buf.indexOf('\\n\\n')+2)); ${result}`);
 }
 const proposal=(edits:{path:string;content:string;summary?:string}[])=>
   `console.log(JSON.stringify({changes:${JSON.stringify(edits)}.map(c=>({...c,summary:c.summary || '替身提炼',gaps:ctx.pending.map(g=>g.id)}))}));`;
-function recorded(f:ReturnType<typeof fixture>, id:string, when=at) {
-  const dir=join(f.root,id), ledger=write(join(dir,"ledger.jsonl"),JSON.stringify({type:"开工",n:1,at:when,task:{repo:f.repo,executionId:id,profile:"后端",commonKnowledgeHash:digest("common")}})+"\n");
+function recorded(f:ReturnType<typeof fixture>, id:string, when=at, knowledgeAware=true) {
+  const task={repo:f.repo,executionId:id,...(knowledgeAware && {profile:"后端",commonKnowledgeHash:digest("common")})};
+  const dir=join(f.root,id), ledger=write(join(dir,"ledger.jsonl"),JSON.stringify({type:"开工",n:1,at:when,task})+"\n");
   let n=1;
   const fact=(row:object)=>appendFileSync(ledger,JSON.stringify({n:++n,at:when,...row})+"\n");
   const review=(round:number,raw:string,result="通过",ruleHashes:Record<string,string>={})=>{
@@ -106,7 +107,9 @@ test("K1 A9：开工只读提示，预览与模型提案绑定，授权后落盘
   const decision=approve(f,p), flags=["--decision",decision,"--apply",p.planId];
   const A=run(f,"提炼",flags,now+2*day); assert(A.applied.complete); assert.equal(A.alreadyProcessed,false);
   assert.equal(read(join(f.repo,path)),ruleText("P1",{status:"🟡待验证"}));
-  assert.equal([...readGaps(f.repo).data.values()].filter(({gap})=>gap.status==="已处理").length,5);
+  const settled=readGaps(f.repo);
+  assert.equal([...settled.data.values()].filter(({gap})=>gap.status==="已处理").length,5);
+  assert.equal(settled.adoptedAt,now,"未先收集时也要为首次落盘固定观察起点");
   const planDir=join(f.repo,".dev-loop-coord","plans",p.planId);
   assert.equal(read(join(planDir,"decision.original.json")),read(decision));
   assert.equal(read(join(planDir,"2.original")),original);
@@ -157,6 +160,46 @@ test("K1 A10：按账本现算误报率、失效锚点及穿透；观察期不�
   fakeDistill(f,proposal([{path:"docs/knowledge/rules/R1.md",content:read(live).replace("🟢生效","⚫已废弃")} ]));
   assert.throws(()=>run(f,"提炼"),/首月仅观测/);
   assert.equal(digest(read(live)),hashes.R1); assert.equal(digest(read(dead)),hashes.Dead);
+});
+
+test("K1 A10 复审：首次收集历史线索后立即提炼，仍保护完整 30 天",t=>{
+  const f=fixture(t), oldAt=new Date(now-60*day).toISOString(), legacy=recorded(f,"before-k1",oldAt,false);
+  legacy.fact({type:"答复",text:"重试时保留旧值"});
+  for (const _ of [0,1]) legacy.fact({type:"复测",kind:"产品",check:{result:"失败"}});
+  writeIndex(f.repo,"R-legacy");
+  const rule=writeRule(f.repo,"R-legacy"), original=read(rule);
+  const fake=fakeDistill(f,proposal([{path:"docs/knowledge/rules/R-legacy.md",content:original.replace("🟢生效","⚫已废弃")} ]));
+
+  const opening=run(f,"开工");
+  assert.equal(opening.observeOnly,true);
+  assert.equal(opening.daysSinceLastDistill,60,"沉淀提示可看历史事件时间，不代表已过观察期");
+  assert.equal(opening.distillReady,true);
+  assert(!existsSync(gapsPath(f.repo))); assert(!existsSync(fake.calls));
+  const first=run(f,"收集");
+  assert.equal(first.observeOnly,true); assert.equal(first.appended,2);
+  const stored=readGaps(f.repo);
+  assert.deepEqual([...stored.data.values()].map(({gap})=>gap.at),[oldAt,oldAt]);
+  assert.throws(()=>run(f,"提炼",[],now+1),/首月仅观测/);
+  assert.equal(stored.adoptedAt,now);
+  assert.deepEqual(readdirSync(join(f.repo,".dev-loop-coord")),["gaps.md"]);
+  assert.equal(run(f,"收集",[],now+15*day).appended,0);
+  assert.equal(read(gapsPath(f.repo)),stored.raw,"重复收集不刷新接入时间或重复写线索");
+  assert.equal(run(f,"开工",[],now+30*day-1).observeOnly,true);
+  const after=run(f,"提炼",[],now+30*day);
+  assert.equal(after.observeOnly,false); assert.match(after.proposal.changes[0].content,/⚫已废弃/);
+  assert.equal(read(rule),original,"过了观察期仍只预览，不改规则");
+});
+
+test("K1 A10 复审：无接入标记的旧线索表按首次收集补记，不重复追加旧行",t=>{
+  const f=fixture(t), file=seed(f.repo,2,new Date(now-60*day).toISOString()), raw=read(file);
+  assert.equal(run(f,"开工").observeOnly,true);
+  assert.equal(read(file),raw,"只读开工不补写旧线索表");
+  const c=run(f,"收集"), store=readGaps(f.repo);
+  assert.equal(c.observeOnly,true); assert.equal(c.appended,0);
+  assert.equal(store.adoptedAt,now); assert.equal(store.data.size,2);
+  assert(store.raw.endsWith(raw),"只补一条元数据，旧表字节不变");
+  assert.equal(run(f,"开工",[],now+29*day).observeOnly,true);
+  assert.equal(run(f,"开工",[],now+30*day).observeOnly,false);
 });
 
 test("K1 T3：三条必修只给第 2 条挂 R2，下一轮只归该条接受异议",t=>{

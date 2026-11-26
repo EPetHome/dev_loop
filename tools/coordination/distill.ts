@@ -117,7 +117,7 @@ function buildPlan(o:DistillInput, s:KnowledgeSignals, p:Proposal) {
   }
   if (changes.length) {
     const file=gapsPath(o.root), original=bytes(o.root,file);
-    changes.push({kind:"线索结算",to:file,...(original && {from:file,before:hash(original)}),content:renderGaps(s.store,s.newGaps,handled),
+    changes.push({kind:"线索结算",to:file,...(original && {from:file,before:hash(original)}),content:renderGaps(s.store,s.newGaps,s.adoptedAt,handled),
       summary:`结算获批方案覆盖的 ${handled.size} 条线索`,sources:[...handled].map(id=>queue.get(id)!.source)});
   }
   return previewAttempt({project:o.root,command:"提炼",basis:p.basis,date:p.at.slice(0,10),changes});

@@ -25,9 +25,12 @@ function gap(kind:string, ident:unknown, at:string, text:string, source:Ref): Ga
 function tableLine(g:Gap) { return `| ${[g.at,g.text,g.kind,g.status,sourceText(g.source),g.id].map(esc).join(" | ")} |`; }
 export function readGapText(raw:string, file:string) {
   const lines = raw.split("\n"), data = new Map<string,{line:number;gap:Gap}>();
+  let adoptedAt:number|undefined;
   for (const [line,s] of lines.entries()) {
-    if (!s.trimStart().startsWith("|")) continue;
-    const cells=s.trim().replace(/^\||\|$/g,"").split(/(?<!\\)\|/).map(v=>unesc(v.trim().replace(/\\\|/g,"|")));
+    const trimmed=s.trim();
+    adoptedAt ??= time(/^<!-- dev-loop-coord:adopted-at (\S+) -->$/.exec(trimmed)?.[1]);
+    if (!trimmed.startsWith("|")) continue;
+    const cells=trimmed.replace(/^\||\|$/g,"").split(/(?<!\\)\|/).map(v=>unesc(v.trim().replace(/\\\|/g,"|")));
     const [at,text,kind,status,path,id]=cells;
     if (at==="时间" || /^:?-+:?$/.test(at)) continue;
     if (cells.length<5 || cells.length>6 || when(at)===undefined || !text || !kind || !path || ![pending,done,"忽略"].includes(status) || id && !/^[a-f0-9]{64}$/.test(id))
@@ -37,14 +40,14 @@ export function readGapText(raw:string, file:string) {
     if (data.has(g.id)) throw new Error(`线索 ID 重复：${file}:${line+1}`);
     data.set(g.id,{line,gap:g});
   }
-  return {raw,lines,data};
+  return {raw,lines,data,adoptedAt};
 }
 export function readGaps(repo:string) {
   const file=gapsPath(repo), read=new Reader(repo), raw=read.text(file);
   if (read.warnings.length) throw new Error(read.warnings[0].message);
   return readGapText(raw || "",file);
 }
-export function renderGaps(store:ReturnType<typeof readGaps>, additions:Gap[], handled = new Set<string>()) {
+export function renderGaps(store:ReturnType<typeof readGaps>, additions:Gap[], adoptedAt:number, handled = new Set<string>()) {
   let text=store.raw;
   if (handled.size) {
     const lines=[...store.lines];
@@ -55,7 +58,7 @@ export function renderGaps(store:ReturnType<typeof readGaps>, additions:Gap[], h
     text = text || header;
     text += (text.endsWith("\n") ? "" : "\n") + additions.map(g=>tableLine(handled.has(g.id) ? {...g,status:done} : g)).join("\n") + "\n";
   }
-  return text;
+  return store.adoptedAt===undefined && text ? `<!-- dev-loop-coord:adopted-at ${iso(adoptedAt)} -->\n\n${text}` : text;
 }
 const flow = (s:string) => windowStep(s) || /^(?:请\s*)?(?:继续|续跑|重试|加轮|停止|放弃|交付|查询|合入|部署|推送|合入[、，,或者和并及\s]*(?:再)?(?:部署|推送))[。！!]*$/.test(s);
 const correction = /^(?:\s|[-*])*(?:我?纠正|更正|纠偏|不对|实际(?:是|应)|应该|应当|改为|不是[\s\S]+而是|不要[\s\S]+(?:应该|改为|要用))/;
@@ -109,8 +112,8 @@ export function knowledgeSignals(repo:string,tasks:string,issuesDir:string,cfg:K
   }
   const newGaps=[...findings.values()].filter(g=>!store.data.has(g.id));
   const queued=[...store.data.values()].map(x=>x.gap).concat(newGaps).filter(g=>g.status===pending);
-  const firstRecorded=[...store.data.values()].map(x=>when(x.gap.at) ?? now);
-  const adoptedAt=Math.min(now,...firstRecorded,...books.filter(b=>b.knowledgeAware).map(b=>time(b.at) ?? now));
+  // 历史答复、复测等线索的发生时间不代表接入过 K1。只有接入标记或有知识快照的开工可作证。
+  const adoptedAt=Math.min(now,store.adoptedAt ?? books.reduce((first,b)=>b.knowledgeAware ? Math.min(first,time(b.at) ?? now) : first,now));
   const observeOnly = now-adoptedAt<days(cfg.observeOnlyDays);
   return {store,newGaps,queued,events,stats,gate,books,warnings,adoptedAt,observeOnly};
 }
@@ -126,10 +129,11 @@ export function distillStatus(repo:string, s:KnowledgeSignals, cfg:KnowledgeConf
 export function collectGaps(repo:string,tasks:string,issues:string,cfg:KnowledgeConfig,now:number) {
   return gapsLock(repo,()=>{
     const s=knowledgeSignals(repo,tasks,issues,cfg,now), file=gapsPath(repo);
-    if (s.newGaps.length) {
+    // 老表可能已有线索而无需追加；首次仍补记接入时间。没有线索的普通卡不建表。
+    if (s.newGaps.length || s.store.adoptedAt===undefined && s.store.data.size) {
       const ids=new Reader(repo).list(join(statePath(repo),"plans")).filter(e=>e.isDirectory() && /^[a-f0-9]{64}$/.test(e.name)).map(e=>e.name);
       if (pendingPlans(repo,ids).length) throw new Error("有中断的协调计划，请先恢复，再收集线索");
-      const existed=entry(repo,file), text=renderGaps(s.store,s.newGaps);
+      const existed=entry(repo,file), text=renderGaps(s.store,s.newGaps,s.adoptedAt);
       mkdir(repo,statePath(repo));
       if (!existed) publish(repo,file,text);
       else {
