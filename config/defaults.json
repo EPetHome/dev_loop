@@ -12,5 +12,11 @@
   },
   "windowStartupSec": 60, "inboxIntervalMs": 1000, "snapshotTimeoutMin": 5,
   "pushTimeoutSec": 120, "pushVerifyTimeoutSec": 30,
-  "reviewerCmd": "", "setup": "", "localFiles": []
+  "reviewerCmd": "", "setup": "", "localFiles": [],
+  "knowledge": {
+    "maxAutoInjectRules": 2, "indexMaxLines": 80, "cardMaxLines": 60, "maxActiveRulesPerType": 15,
+    "distillMinGaps": 5, "distillMaxDays": 7, "overturnedThreshold": 2, "overturnedRatio": 0.3,
+    "zombieZeroHitBatches": 8, "observeOnlyDays": 30,
+    "distillModel": "openai-codex/gpt-6.2-sol", "distillThinking": "xhigh", "distillCmd": ""
+  }
 }

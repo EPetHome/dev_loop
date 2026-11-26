@@ -44,7 +44,9 @@ export function binding(l:Ledger,sha:string) {
   const files=fileHashes(t.repo,c.localFiles), sketch=t.版式 ? readText(t.版式.草图) : "",
     images=l.delivery?.commit===sha ? l.delivery.images : l.rows.findLast(r=>r.type==="提交" && r.sha===sha)?.value.images || [];
   const key=digest(JSON.stringify([sha,pinnedTree,base,hashes,test,files,c.setup,c.limits,readText(reviewPrompt),
-    c.reviewerCmd,c.reviewerModel,c.reviewerThinking,sketch,images.map((p:string)=>digest(readFileSync(p)))]));
+    c.reviewerCmd,c.reviewerModel,c.reviewerThinking,sketch,images.map((p:string)=>digest(readFileSync(p))),
+    ...(t.commonKnowledgeHash || t.profile ? [{profile:t.profile,definition:t.profileDefinition,extensionHash:digest(JSON.stringify(t.extensions ?? null)),
+      commonKnowledge:t.commonKnowledgeHash,projectKnowledge:t.projectKnowledgeHash,baseCommit:t.baseCommit,maxAutoInjectRules:c.knowledge?.maxAutoInjectRules}] : [])]));
   return {sha,tree:pinnedTree,key,base,hashes,prompt,acceptance,test,e2e,files,sketch,images};
 }
 export function evidence(rows:Entry[],sha:string,key:string,pinnedTree:string) {

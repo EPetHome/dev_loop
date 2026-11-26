@@ -1,0 +1,257 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
+import { join } from "node:path";
+import { fixture, write, writeFixtureScript, deliverAndSettle, PASS, sq, ROOT, NODE } from "./helpers.ts";
+import { knowledgePath, writeIndex, writeRule, ruleText, receiptText } from "./knowledge-fixtures.ts";
+import { digest } from "../src/infra/files.ts";
+import { coordinate } from "../tools/coordinate.ts";
+import { gapsPath, readGaps } from "../tools/coordination/gaps.ts";
+
+const at = "2026-11-26T12:00:00.000Z", now=Date.parse(at), day=24*60*60_000, read=(p:string)=>readFileSync(p,"utf8");
+const cli=join(ROOT,"tools/coordinate.ts"), args=(f:ReturnType<typeof fixture>,command:string,more:string[]=[])=>[command,"--project",f.repo,"--tasks-root",f.root,...more];
+const run=(f:ReturnType<typeof fixture>,command:string,more:string[]=[],clock=now):any=>coordinate(args(f,command,more),clock);
+const subprocess=(f:ReturnType<typeof fixture>,command:string,...more:string[])=>spawnSync(NODE,[cli,...args(f,command,more)],{env:f.env,encoding:"utf8",timeout:15_000});
+const pathToDecision=(f:ReturnType<typeof fixture>,id:string)=>join(f.repo,".dev-loop-coord","本人决定",id+".json");
+const approve=(f:ReturnType<typeof fixture>,p:any)=>write(pathToDecision(f,p.planId),JSON.stringify({...p.decisionTemplate,reason:"替身：批准落盘该预览"},null,2));
+function seed(repo:string, count:number, date=at) {
+  const file=gapsPath(repo), head="| 时间 | 线索 | 类别 | 状态 | 原件 | ID |\n|---|---|---|---|---|---|\n";
+  const rows=Array.from({length:count},(_,i)=>`| ${date} | 重试后需核对记录 ${i} | 评审缺口 | 待处理 | src/app.txt | ${digest("gap-"+i)} |\n`);
+  return write(file,head+rows.join(""));
+}
+function fakeDistill(f:ReturnType<typeof fixture>, result:string) {
+  const input=join(f.base,"distill-input.txt"), calls=join(f.base,"distill-calls");
+  writeFixtureScript(join(f.repo,"distill.cjs"),"node",`const fs=require('node:fs'); const buf=fs.readFileSync(0,'utf8');
+fs.writeFileSync(${JSON.stringify(input)},buf); fs.appendFileSync(${JSON.stringify(calls)},'call\\n');
+const ctx=JSON.parse(buf.slice(buf.indexOf('\\n\\n')+2)); ${result}`);
+  write(join(f.repo,".autoreview.json"),JSON.stringify({knowledge:{distillCmd:"distill.cjs"}}));
+  return {input,calls};
+}
+const proposal=(edits:{path:string;content:string;summary?:string}[])=>
+  `console.log(JSON.stringify({changes:${JSON.stringify(edits)}.map(c=>({...c,summary:c.summary || '替身提炼',gaps:ctx.pending.map(g=>g.id)}))}));`;
+function recorded(f:ReturnType<typeof fixture>, id:string, when=at) {
+  const dir=join(f.root,id), ledger=write(join(dir,"ledger.jsonl"),JSON.stringify({type:"开工",n:1,at:when,task:{repo:f.repo,executionId:id,profile:"后端",commonKnowledgeHash:digest("common")}})+"\n");
+  let n=1;
+  const fact=(row:object)=>appendFileSync(ledger,JSON.stringify({n:++n,at:when,...row})+"\n");
+  const review=(round:number,raw:string,result="通过",ruleHashes:Record<string,string>={})=>{
+    const orig=write(join(dir,`review-${"a".repeat(40)}-r${round}-a${n}.md`),raw);
+    fact({type:"评审",check:{result,evidence:[orig]},value:{round,ruleHashes}});
+  };
+  return {dir,ledger,fact,review};
+}
+const must=(n:number)=>"## 结论：需返修\n## 必修\n"+Array.from({length:n},(_,i)=>`${i+1}. 位置：src/app.txt:${i+1}\n   触发：重试\n   类别：①\n`).join("");
+const recheck=(body:string)=>PASS.replace("## 上轮必修复查\n无","## 上轮必修复查\n"+body);
+
+test("K1 A7：门禁逐项拦截体量、缺段、坏链，合规与并存告警可区分",t=>{
+  const f=fixture(t), index=writeIndex(f.repo,"Valid"), card=writeRule(f.repo,"Valid");
+  const baseline=read(card), short=read(index), check=()=>{
+    const r=subprocess(f,"门禁"); return {status:r.status,...JSON.parse(r.stdout)};
+  };
+  write(join(f.repo,"REVIEW.md"),"Old review text");
+  const pass=check(); assert.equal(pass.status,0); assert(pass.ok); assert.match(pass.warnings.find((w:any)=>w.code==="并存").message,/旧 REVIEW\.md 未再加载/);
+  for (const [file,content,reason] of [
+    [index,short+"空行\n".repeat(79),/81 行，超过 80/],
+    [card,baseline+"追加\n".repeat(50),/超过 60 行/],
+    [card,baseline.replace("## 反模式","## 草稿"),/缺少非空.*反模式/],
+    [card,baseline.replace(/正文-Valid[^\n]+\n/,"\n"),/正确做法/],
+    [card,baseline+"[欠缺](./missing.md#还没有)\n",/相对链接坏链/],
+    [card,baseline.replace('cardTypes: ["后端"]','cardTypes: 后端'),/frontmatter 数组/]
+  ] as const) {
+    const original=read(file); write(file,content);
+    const invalid=check(); assert.equal(invalid.status,1); assert.equal(invalid.ok,false);
+    assert(invalid.errors.some((e:any)=>e.file===file && reason.test(e.message)),JSON.stringify(invalid.errors));
+    write(file,original);
+  }
+  for (let i=1;i<=15;i++) writeRule(f.repo,"Extra-"+i);
+  assert.match(JSON.stringify(check().errors),/后端.*16 张活跃规则，超过 15/);
+});
+
+test("K1 A8：真实替身执行顺利通过写 0 行；缺口与漏网只追加 gaps.md",async t=>{
+  const reviewWithGap=PASS+receiptText("无","并发时需保留原始状态"), f=fixture(t,{reviewer:`if grep -q abnormal src/app.txt; then printf %s ${sq(reviewWithGap)}; else printf %s ${sq(PASS+receiptText())}; fi`});
+  appendFileSync(join(f.repo,".gitignore"),".dev-loop-coord/\n"); f.git("add",".");f.git("commit","-m","ignore private data");
+  const task=await f.prepare(); write(join(task.worktree,"src/app.txt"),"ordinary delivery\n");
+  await deliverAndSettle(task.dir);
+  const stateDir=join(f.repo,".dev-loop-coord");
+  assert.equal(run(f,"收集").appended,0); assert(!existsSync(stateDir));
+  write(f.card,JSON.stringify({...f.raw,name:"有缺口"}));
+  const exceptional=await f.prepare(); write(join(exceptional.worktree,"src/app.txt"),"abnormal delivery\n"); await deliverAndSettle(exceptional.dir);
+  assert(!existsSync(stateDir),"核心没有创建协调目录");
+  const issue=write(join(f.repo,"issues","【bug】并发丢状态.md"),"# 【bug】并发丢状态\n本该拦住：新问题\n");
+  f.git("add",f.card,issue); f.git("commit","-m","add issue evidence");
+  const before=f.git("status","--porcelain"), l=read(join(exceptional.dir,"ledger.jsonl"));
+  const collection=subprocess(f,"收集"); assert.equal(collection.status,0,collection.stderr);
+  const result=JSON.parse(collection.stdout); assert.equal(result.appended,2);
+  assert.deepEqual(readdirSync(stateDir),["gaps.md"]);
+  const bytes=read(gapsPath(f.repo)); assert.match(bytes,/评审缺口/); assert.match(bytes,/漏网问题/);
+  assert.equal(run(f,"收集").appended,0); assert.equal(read(gapsPath(f.repo)),bytes);
+  assert.equal(f.git("status","--porcelain"),before); assert.equal(read(join(exceptional.dir,"ledger.jsonl")),l);
+  assert(!existsSync(knowledgePath(f.repo,"rules"))); assert(!existsSync(knowledgePath(f.repo,"practice")));
+});
+
+test("K1 A9：开工只读提示，预览与模型提案绑定，授权后落盘、归档、双 Agent 幂等",async t=>{
+  const f=fixture(t); seed(f.repo,5);
+  const path="docs/knowledge/practice/P1.md", fake=fakeDistill(f,proposal([
+    {path,content:ruleText("P1",{status:"🟡待验证"})},
+    {path:"docs/knowledge/index.md",content:"# 经验\n- [P1](practice/P1.md)\n"}
+  ]));
+  const original=read(gapsPath(f.repo));
+  const start=run(f,"开工"); assert.equal(start.distillReady,true);assert.equal(start.pendingGaps,5);
+  assert.match(start.distillCommand,/^node tools\/coordinate\.ts 提炼 --project /); assert(start.distillCommand.includes(f.repo));
+  assert(!existsSync(fake.calls)); assert.deepEqual(readdirSync(join(f.repo,".dev-loop-coord")),["gaps.md"]);
+  const p=run(f,"提炼"); assert(p.gate.ok); assert.equal(p.planId,p.proposalId); assert.match(p.planId,/^[a-f0-9]{64}$/);
+  assert(!existsSync(join(f.repo,path))); assert.equal(read(gapsPath(f.repo)),original);
+  assert.throws(()=>run(f,"提炼",["--apply",p.planId]),/唯一的本人决定/);
+  const decision=approve(f,p), flags=["--decision",decision,"--apply",p.planId];
+  const A=run(f,"提炼",flags,now+2*day); assert(A.applied.complete); assert.equal(A.alreadyProcessed,false);
+  assert.equal(read(join(f.repo,path)),ruleText("P1",{status:"🟡待验证"}));
+  assert.equal([...readGaps(f.repo).data.values()].filter(({gap})=>gap.status==="已处理").length,5);
+  const planDir=join(f.repo,".dev-loop-coord","plans",p.planId);
+  assert.equal(read(join(planDir,"decision.original.json")),read(decision));
+  assert.equal(read(join(planDir,"2.original")),original);
+  const stamp=read(join(planDir,"distilled.json"));
+  rmSync(decision);
+  const B=run(f,"提炼",["--apply",p.planId],now+3*day); assert(B.alreadyProcessed); assert.deepEqual(B.applied,A.applied);
+  assert.equal(read(join(planDir,"distilled.json")),stamp); assert.equal(read(fake.calls),"call\n");
+  const after=run(f,"开工",[],now+3*day); assert.equal(after.daysSinceLastDistill,1); assert.equal(after.pendingGaps,0); assert(!after.distillReady);
+});
+
+test("K1 A9 guard：门禁不合格、变更后的预览和被篡改的决定均拒绝落盘",t=>{
+  const f=fixture(t), original=seed(f.repo,5), index="docs/knowledge/index.md", practice="docs/knowledge/practice/P1.md";
+  fakeDistill(f,proposal([{path:practice,content:ruleText("P1",{status:"🟡待验证"})},{path:index,content:"# 空\n"+"占位\n".repeat(80)}]));
+  const bad=run(f,"提炼"); assert.equal(bad.gate.ok,false); approve(f,bad);
+  assert.throws(()=>run(f,"提炼",["--apply",bad.planId]),/知识门禁未通过.*超过 80 行/);
+  assert(!existsSync(join(f.repo,practice)));
+  fakeDistill(f,proposal([{path:practice,content:ruleText("P1",{status:"🟡待验证"})},{path:index,content:"# 新索引\n"}]));
+  const good=run(f,"提炼"); const decision=approve(f,good);
+  appendFileSync(original,"\n新线索表注释\n");
+  assert.throws(()=>run(f,"提炼",["--apply",good.planId]),/预览依据已变化/);
+  const fresh=run(f,"提炼"); assert.notEqual(fresh.planId,good.planId);
+  const edited=JSON.parse(read(approve(f,fresh))); edited.proposal.changes[0].summary="未预览的正文";
+  write(pathToDecision(f,fresh.planId),JSON.stringify(edited));
+  assert.throws(()=>run(f,"提炼",["--apply",fresh.planId]),/与预览 planId 不符/);
+  assert(!existsSync(join(f.repo,index))); assert(!existsSync(join(f.repo,practice))); assert(existsSync(decision));
+});
+
+test("K1 A10：按账本现算误报率、失效锚点及穿透；观察期不淘汰规则",t=>{
+  const f=fixture(t); writeIndex(f.repo,"R1","Dead"); const live=writeRule(f.repo,"R1"), dead=writeRule(f.repo,"Dead",{globs:["gone/**"]});
+  const former=write(join(f.repo,"gone","only.txt"),"示例\n"); f.git("add",".");f.git("commit","-m","tracked anchor");
+  const hashes={R1:digest(read(live)),Dead:digest(read(dead))};
+  for (const [i,channel] of ["dev-hook","review-auto"].entries()) {
+    const b=recorded(f,"false-positive-"+i);
+    b.fact({type:"规则推送",channel,value:{ruleId:"R1",ruleHash:hashes.R1,triggerPath:"src/app.txt",round:1}});
+    b.review(1,must(1)+receiptText("必修第 1 条 ← [[R1]]"),"必修",hashes);
+    b.review(2,recheck("第 1 条：接受异议 —— 现有边界允许。")+receiptText(),"通过",hashes);
+    b.fact({type:"完成"});
+  }
+  write(join(f.repo,"issues","【bug】规则漏网.md"),"# 【bug】规则漏网\n本该拦住：[[R1]] 漏检。\n引入批次：false-positive-1\n");
+  assert(!run(f,"门禁").warnings.some((w:any)=>w.ruleId==="Dead"));
+  rmSync(former);
+  const stat=run(f,"rule-events"), r=stat.stats.find((v:any)=>v.ruleId==="R1");
+  assert.deepEqual([r.injected,r.cited,r.overturned,r.penetrated,r.overturnedRatio],[2,2,2,1,1]);
+  assert.deepEqual(stat.events.filter((e:any)=>e.event==="injected").map((e:any)=>e.channel),["dev-hook","review-auto"]);
+  assert(stat.events.filter((e:any)=>e.event==="overturned").every((e:any)=>e.ruleHash===hashes.R1 && e.item===1));
+  const result=run(f,"收集"); assert(result.observeOnly);
+  const text=read(gapsPath(f.repo)); assert.match(text,/疑似误报.*2\/2/); assert.match(text,/僵尸\/锚点失效：Dead 的 globs 在当前仓库匹配 0 文件/); assert.match(text,/穿透：R1/);
+  fakeDistill(f,proposal([{path:"docs/knowledge/rules/R1.md",content:read(live).replace("🟢生效","⚫已废弃")} ]));
+  assert.throws(()=>run(f,"提炼"),/首月仅观测/);
+  assert.equal(digest(read(live)),hashes.R1); assert.equal(digest(read(dead)),hashes.Dead);
+});
+
+test("K1 T3：三条必修只给第 2 条挂 R2，下一轮只归该条接受异议",t=>{
+  const f=fixture(t); const b=recorded(f,"receipt-three"), ruleHashes={R1:digest("R1"),R2:digest("R2"),R3:digest("R3")};
+  b.review(1,must(3)+receiptText("必修第 2 条 ← [[R2]]"),"必修",ruleHashes);
+  b.review(2,recheck("第 1 条：已修\n第 2 条：接受异议\n第 3 条：已修")+receiptText(),"通过",ruleHashes);
+  const view=run(f,"rule-events");
+  assert.deepEqual(view.events.map((e:any)=>[e.event,e.ruleId,e.item,e.round,e.ruleHash]),[["cited","R2",2,1,ruleHashes.R2],["overturned","R2",2,1,ruleHashes.R2]]);
+  assert(!existsSync(gapsPath(f.repo)));
+  write(gapsPath(f.repo),"| 有误 |\n"); assert.deepEqual(run(f,"rule-events").events,view.events,"观测不得依赖线索表");
+});
+
+test("K1 T4：两条近期线索不开启提炼、不调模型、不改文件",t=>{
+  const f=fixture(t); const file=seed(f.repo,2,new Date(now-day).toISOString()), content=read(file);
+  const fake=fakeDistill(f,'throw new Error("开工绝不能调模型");');
+  const p=run(f,"开工"); assert.equal(p.pendingGaps,2); assert.equal(p.daysSinceLastDistill,1);
+  assert.equal(p.distillReady,false); assert.equal(p.distillCommand,undefined); assert.equal(p.distillReason,undefined);
+  assert.equal(read(file),content); assert(!existsSync(fake.calls));
+  const later=run(f,"开工",[],now+6*day); assert.equal(later.distillReady,true); assert.match(later.distillReason,/7 天/); assert(!existsSync(fake.calls));
+});
+
+test("K1 T5：不默认跨项目读盘；显式共享只有脱敏摘要和出处路径",t=>{
+  const f=fixture(t); seed(f.repo,2);
+  const other=join(f.base,"另一项目"); mkdirSync(other);
+  const evidence=write(join(other,"issues","【bug】重试.md"),"PRIVATE-RAW-TEXT 内部个人资料\n");
+  const source=seed(other,1), secret="PRIVATE-LINE x-private@example.invalid sk-pretend-credential 张三";
+  write(source,read(source).replace("重试后需核对记录 0",`重试 ${secret}`).replace("src/app.txt",evidence));
+  const fake=fakeDistill(f,'console.log(JSON.stringify({changes:[]}));');
+  const input=()=>JSON.parse(read(fake.input).split("\n\n").at(-1)!);
+  run(f,"提炼"); assert.deepEqual(input().crossProject,[]); assert.doesNotMatch(read(fake.input),/另一项目|PRIVATE/);
+  run(f,"提炼",["--cross-project",other]); assert.deepEqual(input().crossProject,[{summary:"评审发现规则缺口，涉及重试。",source:"issues/【bug】重试.md"}]);
+  assert.doesNotMatch(read(fake.input),/PRIVATE|sk-pretend|example\.invalid|张三/);
+  // 默认调用甚至不需要另一项目有可读的协调文件。
+  rmSync(source); symlinkSync(evidence,source);
+  assert.doesNotThrow(()=>run(f,"提炼"));
+  assert.throws(()=>run(f,"提炼",["--cross-project",other]),/普通路径/);
+});
+
+test("K1 gaps：反复返修、复测失败、本人纠正和连续同类零命中；排除流程口令",t=>{
+  const f=fixture(t); writeIndex(f.repo,"R4"); const r=writeRule(f.repo,"R4",{globs:[]}), pinned={R4:digest(read(r))};
+  write(join(f.repo,".autoreview.json"),JSON.stringify({knowledge:{zombieZeroHitBatches:2}}));
+  const b=recorded(f,"a-repair");
+  b.review(1,must(1)+receiptText(),"必修",pinned); b.review(2,must(1)+receiptText(),"必修",pinned);
+  b.review(3,PASS+receiptText(),"通过",pinned); b.fact({type:"完成"});
+  for (const _ of [0,1]) b.fact({type:"复测",kind:"产品",check:{result:"失败"}});
+  for (const [type,text] of [["窗口原话","合入并部署"],["窗口原话","请看看"],["答复","继续"],["窗口原话","更正：重试时先保留原状态"],["答复","重试必须幂等"]]) b.fact({type,text});
+  const second=recorded(f,"b-pass"); second.review(1,PASS+receiptText(),"通过",pinned); second.fact({type:"完成"});
+  const c=run(f,"收集"); assert.equal(c.appended,5);
+  assert.deepEqual(c.newGaps.map((g:any)=>g.kind).sort(),["反复返修","反复返修","本人纠正","本人纠正","规则探针"].sort());
+  assert.match(read(gapsPath(f.repo)),/僵尸\/连续零命中/);
+  assert.doesNotMatch(read(gapsPath(f.repo)),/请看看|合入并部署|继续/);
+});
+
+const exec=promisify(execFile);
+test("K1 提炼：默认 Pi 入口禁用工具和上下文，模型与档位取项目配置",t=>{
+  const f=fixture(t); seed(f.repo,1);
+  const observed=join(f.base,"pi-args.json"), script=writeFixtureScript(join(f.base,"pi-readonly.cjs"),"node",`
+const fs=require('node:fs'); const input=fs.readFileSync(0,'utf8');
+fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({args:process.argv.slice(2),input}));
+console.log(JSON.stringify({changes:[]}));
+`);
+  write(join(f.repo,".autoreview.json"),JSON.stringify({knowledge:{distillModel:"fixture/semantic",distillThinking:"high"}}));
+  f.env.PI_BIN=script;
+  const r=subprocess(f,"提炼"); assert.equal(r.status,0,r.stderr);
+  const call=JSON.parse(read(observed));
+  for (const flag of ["-p","--no-session","--no-tools","--no-extensions","--no-mcp","--no-skills","--no-context-files"]) assert(call.args.includes(flag),flag);
+  assert.deepEqual(call.args.slice(-4),["--model","fixture/semantic","--thinking","high"]);
+  assert.match(call.input,/重试后需核对记录 0/);
+});
+test("K1 apply：知识替换在接住原件后被杀，可从同一计划恢复",async t=>{
+  const f=fixture(t); seed(f.repo,5);
+  const original="# 老索引\n", index=knowledgePath(f.repo,"index.md"), changed="# 新索引\n";
+  write(index,original); fakeDistill(f,proposal([{path:"docs/knowledge/index.md",content:changed}]));
+  const p=run(f,"提炼"), flags=["--apply",p.planId]; approve(f,p);
+  const patch=write(join(f.base,"interrupt.mjs"),`import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+const rename=fs.renameSync; fs.renameSync=(src,dst)=>{rename(src,dst); if (src===${JSON.stringify(index)} && String(dst).endsWith('.original')) process.kill(process.pid,'SIGKILL');}; syncBuiltinESMExports();`);
+  const invocation=`import {coordinate} from ${JSON.stringify(cli)}; coordinate(${JSON.stringify(args(f,"提炼",flags))},${now});`;
+  await assert.rejects(exec(NODE,["--import",patch,"--input-type=module","-e",invocation],{env:f.env,timeout:15_000}),{signal:"SIGKILL"});
+  assert(!existsSync(index));
+  const applied=run(f,"提炼",flags); assert(applied.applied.complete);
+  assert.equal(read(index),changed); assert.equal(read(applied.applied.results[0].original),original);
+});
+
+test("K1 apply：中断后已落盘前缀被手工移除，不写坏链索引或结算线索",async t=>{
+  const f=fixture(t); seed(f.repo,5);
+  const path="docs/knowledge/practice/Pnew.md";
+  fakeDistill(f,proposal([{path,content:ruleText("Pnew",{status:"🟡待验证"})},
+    {path:"docs/knowledge/index.md",content:"- [Pnew](practice/Pnew.md)\n"}]));
+  const p=run(f,"提炼"), flags=["--apply",p.planId]; approve(f,p);
+  const resultPath=join(f.repo,".dev-loop-coord","plans",p.planId,"0.result.json");
+  const patch=write(join(f.base,"interrupt.mjs"),`import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+const link=fs.linkSync; fs.linkSync=(src,dst)=>{link(src,dst); if (dst===${JSON.stringify(resultPath)}) process.kill(process.pid,'SIGKILL');}; syncBuiltinESMExports();`);
+  const entrypoint=`import {coordinate} from ${JSON.stringify(cli)}; coordinate(${JSON.stringify(args(f,"提炼",flags))},${now});`;
+  await assert.rejects(exec(NODE,["--import",patch,"--input-type=module","-e",entrypoint],{env:f.env,timeout:15_000}),{signal:"SIGKILL"});
+  rmSync(join(f.repo,path));
+  assert.throws(()=>run(f,"提炼",flags),/已落盘的文件被改动/); assert(!existsSync(knowledgePath(f.repo,"index.md")));
+  assert([...readGaps(f.repo).data.values()].every(({gap})=>gap.status==="待处理"));
+});

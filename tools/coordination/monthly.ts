@@ -3,7 +3,7 @@ import { array, day, days, object, ref, str, time } from "./files.ts";
 import { official, roundOf, statusRef, taskRef, type Execution, type Project } from "./history.ts";
 import { introducedRun, readDevTip, type Issue } from "./issues.ts";
 import { links } from "./markdown.ts";
-import { facts, stops, type candidates, type Collected } from "./signals.ts";
+import { facts, stops, type registeredCandidates, type Collected } from "./signals.ts";
 import type { health } from "./health.ts";
 
 function ratio(numerator:number, denominator:number, unknown:number, basis:string) {
@@ -43,7 +43,7 @@ function audits(project: Project, history: Collected[]) {
   return given;
 }
 
-export function monthly(project: Project, month: string, today: number, history: Collected[], list: Issue[], cs: ReturnType<typeof candidates>, inspection: ReturnType<typeof health>) {
+export function monthly(project: Project, month: string, today: number, history: Collected[], list: Issue[], cs: ReturnType<typeof registeredCandidates>, inspection: ReturnType<typeof health>) {
   const entries = history.filter(h => h.run.started !== undefined && day(h.run.started).startsWith(month));
   const runs = entries.map(h=>h.run), ids = new Set(runs.map(r=>r.id));
   const stopped = runs.filter(r=>stops(r).length), knownStops = runs.filter(r=>Array.isArray(facts(r).stops)), resumed = stopped.filter(r=>stops(r).some(s=>s.resolvedBy === "续跑"));

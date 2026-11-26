@@ -29,6 +29,10 @@ export function fakeWindow() {
       if (x.type==="input" && emit("input",{source:x.source || "interactive",text:x.text})?.action!=="handled") {
         idle=false;emit("agent_start");
       }
+      if (x.type==="file-tool") {
+        const result=emit("tool_result",{toolName:x.toolName,input:{path:x.path},content:[{type:"text",text:"原工具结果"}],isError:false});
+        appendFileSync(join(dir,"tool-results.jsonl"),JSON.stringify({id:x.id,file,result})+"\n");
+      }
       if (x.type==="pre-retry") emit("agent_end");
       if (x.type==="settle") {assistant={role:"assistant",content:[{type:"text",text:x.text || "已完成"}],stopReason:x.reason || "stop",errorMessage:x.error};percent=x.percent ?? null;idle=true;emit("agent_settled",{aborted:!!x.aborted});}
       if (x.type==="close") {emit("session_shutdown");process.exit(0);}

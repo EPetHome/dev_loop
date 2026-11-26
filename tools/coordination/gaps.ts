@@ -1,0 +1,142 @@
+import { join } from "node:path";
+import { atomicWrite, iso } from "../../src/infra/files.ts";
+import type { KnowledgeConfig } from "../../src/infra/config.ts";
+import { windowStep } from "../../src/core/state.ts";
+import { activeRule } from "../../src/core/knowledge-format.ts";
+import { hash, days, Reader, ref, str, time, entry, mkdir, object, publish, type Notice, type Ref } from "./files.ts";
+import { knowledgeGate } from "./knowledge-gate.ts";
+import { sections } from "./markdown.ts";
+import { readBooks, readBugs, ruleEvents, ruleStats } from "./rule-events.ts";
+import { gapsLock, lastDistillation, pendingPlans, statePath } from "./write-plan.ts";
+
+export type Gap = {id:string; at:string; text:string; kind:string; status:string; source:Ref};
+export const gapsPath = (repo: string) => join(statePath(repo),"gaps.md");
+const pending = "待处理", done = "已处理";
+const header = "# 待沉淀线索\n\n| 时间 | 线索 | 类别 | 状态 | 原件 | ID |\n|---|---|---|---|---|---|\n";
+const esc = (s:string) => s.replaceAll("&","&amp;").replaceAll("|","&#124;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+const unesc = (s:string) => s.replace(/&(?:amp|#124|lt|gt);/g,m=>({"&amp;":"&","&#124;":"|","&lt;":"<","&gt;":">"})[m]!);
+const sentence = (s:string) => s.trim().split(/\r?\n/,1)[0].replace(/[\p{Cc}]/gu," ").trim().slice(0,180);
+const when = (s: string) => time(s) ?? time(s+"T00:00:00Z");
+const sourceText = (source:Ref) => source.file+(source.line ? `#L${source.line}` : "");
+const key = (kind:string, ident:unknown) => hash(JSON.stringify([kind,ident]));
+function gap(kind:string, ident:unknown, at:string, text:string, source:Ref): Gap {
+  return {id:key(kind,ident),at,kind,status:pending,text:sentence(text),source};
+}
+function tableLine(g:Gap) { return `| ${[g.at,g.text,g.kind,g.status,sourceText(g.source),g.id].map(esc).join(" | ")} |`; }
+export function readGapText(raw:string, file:string) {
+  const lines = raw.split("\n"), data = new Map<string,{line:number;gap:Gap}>();
+  for (const [line,s] of lines.entries()) {
+    if (!s.trimStart().startsWith("|")) continue;
+    const cells=s.trim().replace(/^\||\|$/g,"").split(/(?<!\\)\|/).map(v=>unesc(v.trim().replace(/\\\|/g,"|")));
+    const [at,text,kind,status,path,id]=cells;
+    if (at==="时间" || /^:?-+:?$/.test(at)) continue;
+    if (cells.length<5 || cells.length>6 || when(at)===undefined || !text || !kind || !path || ![pending,done,"忽略"].includes(status) || id && !/^[a-f0-9]{64}$/.test(id))
+      throw new Error(`线索表格式不合法：${file}:${line+1}`);
+    const m = /^(.*?)(?:#L(\d+))?$/.exec(path)!, source=ref(m[1],m[2] ? Number(m[2]) : undefined);
+    const g={id:id || key(kind,[path,text]),at,text,kind,status,source};
+    if (data.has(g.id)) throw new Error(`线索 ID 重复：${file}:${line+1}`);
+    data.set(g.id,{line,gap:g});
+  }
+  return {raw,lines,data};
+}
+export function readGaps(repo:string) {
+  const file=gapsPath(repo), read=new Reader(repo), raw=read.text(file);
+  if (read.warnings.length) throw new Error(read.warnings[0].message);
+  return readGapText(raw || "",file);
+}
+export function renderGaps(store:ReturnType<typeof readGaps>, additions:Gap[], handled = new Set<string>()) {
+  let text=store.raw;
+  if (handled.size) {
+    const lines=[...store.lines];
+    for (const [id,{line,gap:g}] of store.data) if (handled.has(id)) lines[line]=tableLine({...g,status:done});
+    text=lines.join("\n");
+  }
+  if (additions.length) {
+    text = text || header;
+    text += (text.endsWith("\n") ? "" : "\n") + additions.map(g=>tableLine(handled.has(g.id) ? {...g,status:done} : g)).join("\n") + "\n";
+  }
+  return text;
+}
+const flow = (s:string) => windowStep(s) || /^(?:请\s*)?(?:继续|续跑|重试|加轮|停止|放弃|交付|查询|合入|部署|推送|合入[、，,或者和并及\s]*(?:再)?(?:部署|推送))[。！!]*$/.test(s);
+const correction = /^(?:\s|[-*])*(?:我?纠正|更正|纠偏|不对|实际(?:是|应)|应该|应当|改为|不是[\s\S]+而是|不要[\s\S]+(?:应该|改为|要用))/;
+export function observeRules(repo:string,tasks:string,issuesDir:string,cfg:KnowledgeConfig,now:number) {
+  const warnings:Notice[] = [];
+  const gate=knowledgeGate(repo,cfg), books=readBooks(repo,tasks,warnings), bugs=readBugs(repo,issuesDir,warnings,now);
+  const events=ruleEvents(repo,books,bugs,gate.cards), stats=ruleStats(gate.cards,books,events,cfg);
+  return {gate,books,bugs,events,stats,warnings};
+}
+export function knowledgeSignals(repo:string,tasks:string,issuesDir:string,cfg:KnowledgeConfig,now:number) {
+  const {gate,books,bugs,events,stats,warnings}=observeRules(repo,tasks,issuesDir,cfg,now), findings=new Map<string,Gap>();
+  const add=(kind:string,id:unknown,at:string,text:string,source:Ref)=>{
+    const value=gap(kind,id,(time(at) ?? Infinity)<=now ? at : iso(now),text,source);
+    if (value.text && !findings.has(value.id)) findings.set(value.id,value);
+  };
+  const store=readGaps(repo);
+  for (const book of books) {
+    const seenMust=new Map<string,number>(), mustRounds=new Set<number>();
+    for (const r of book.reviews) {
+      const at=str(r.row.value.at);
+      if (r.receipt.gap) add("评审缺口",[book.id,r.round],at,r.receipt.gap,r.source);
+      if (r.result!=="必修") continue;
+      const must=sections(r.raw).find(s=>s.level===2 && s.title==="必修")?.body || "";
+      const locations=must.split(/^[ \t]*\d+[.、)）]/m).flatMap(item=>{
+        const path=/(?:^|\s)位置\s*[:：]\s*`?([^\n`]+?):\d+/.exec(item)?.[1].trim();
+        const trigger=/^[ \t]*触发\s*[:：]\s*([^\r\n]+)/m.exec(item)?.[1].trim();
+        return path && trigger ? [JSON.stringify([path,trigger])] : [];
+      });
+      const types=new Set([...r.receipt.citations.map(c=>c.ruleId),...locations]);
+      if (mustRounds.has(r.round-1) && /^[ \t]*类别\s*[:：]\s*①\s*$/m.test(must) || [...types].some(k=>(seenMust.get(k) ?? r.round)<r.round))
+        add("反复返修",[book.id,"评审"],at,`多轮评审仍有同类必修（第 ${r.round} 轮）`,r.source);
+      mustRounds.add(r.round);
+      for (const type of types) seenMust.set(type,r.round);
+    }
+    const failed=book.rows.filter(r=>r.value.type==="复测" && !["重试","环境"].includes(str(r.value.kind)) && object(r.value.check).result==="失败");
+    if (failed.length>=2) add("反复返修",[book.id,"复测"],str(failed[1].value.at),"同批复测至少两次失败",failed[1].source);
+    for (const {value,source} of book.rows) {
+      const text=str(value.text).trim();
+      if (text && !flow(text) && (value.type==="答复" || value.type==="窗口原话" && correction.test(text)))
+        add("本人纠正",[book.id,value.n],str(value.at),text,source);
+    }
+  }
+  for (const bug of bugs) add("漏网问题",bug.incident,bug.at,bug.incident,ref(bug.file));
+  for (const w of gate.report.warnings) if (w.code==="僵尸/锚点失效") add("规则探针",[w.ruleHash,w.code],iso(now),`${w.code}：${w.message}`,ref(w.file));
+  for (const card of gate.cards.filter(c=>c.status===activeRule)) {
+    const stat=stats.find(s=>s.ruleId===card.id)!;
+    const note=(type:string,text:string,source:Ref=ref(card.file))=>add("规则探针",[card.hash,type],iso(now),`${type}：${card.id}，${text}`,source);
+    if (stat.suspectedFalsePositive) note("疑似误报",`接受异议 ${stat.overturned}/${stat.cited}`,events.find(e=>e.ruleId===card.id && e.event==="overturned")?.source);
+    if (stat.zeroHit) note("僵尸/连续零命中",`连续 ${stat.consecutiveZeroHitBatches} 批同类卡零命中`);
+    if (stat.penetrated) note("穿透",`明确归因的漏网问题 ${stat.penetrated} 张`,events.find(e=>e.ruleId===card.id && e.event==="penetrated")?.source);
+  }
+  const newGaps=[...findings.values()].filter(g=>!store.data.has(g.id));
+  const queued=[...store.data.values()].map(x=>x.gap).concat(newGaps).filter(g=>g.status===pending);
+  const firstRecorded=[...store.data.values()].map(x=>when(x.gap.at) ?? now);
+  const adoptedAt=Math.min(now,...firstRecorded,...books.filter(b=>b.knowledgeAware).map(b=>time(b.at) ?? now));
+  const observeOnly = now-adoptedAt<days(cfg.observeOnlyDays);
+  return {store,newGaps,queued,events,stats,gate,books,warnings,adoptedAt,observeOnly};
+}
+export type KnowledgeSignals = ReturnType<typeof knowledgeSignals>;
+export function distillStatus(repo:string, s:KnowledgeSignals, cfg:KnowledgeConfig, now:number, command:string) {
+  const last=lastDistillation(repo,now), since = last ?? Math.min(now,...s.queued.map(g=>when(g.at) ?? now));
+  const daysSinceLastDistill=Math.max(0,Math.floor((now-since)/days(1))), pendingGaps=s.queued.length;
+  const reason=pendingGaps>=cfg.distillMinGaps ? `待处理 ${pendingGaps} 条，达到 ${cfg.distillMinGaps} 条` :
+    pendingGaps && daysSinceLastDistill>=cfg.distillMaxDays ? `有 ${pendingGaps} 条待处理，已间隔 ${daysSinceLastDistill} 天` : "";
+  return {pendingGaps,daysSinceLastDistill,lastDistilledAt:last === undefined ? null : iso(last),distillReady:!!reason,
+    ...(reason && {distillReason:reason,distillCommand:command}),observeOnly:s.observeOnly};
+}
+export function collectGaps(repo:string,tasks:string,issues:string,cfg:KnowledgeConfig,now:number) {
+  return gapsLock(repo,()=>{
+    const s=knowledgeSignals(repo,tasks,issues,cfg,now), file=gapsPath(repo);
+    if (s.newGaps.length) {
+      const ids=new Reader(repo).list(join(statePath(repo),"plans")).filter(e=>e.isDirectory() && /^[a-f0-9]{64}$/.test(e.name)).map(e=>e.name);
+      if (pendingPlans(repo,ids).length) throw new Error("有中断的协调计划，请先恢复，再收集线索");
+      const existed=entry(repo,file), text=renderGaps(s.store,s.newGaps);
+      mkdir(repo,statePath(repo));
+      if (!existed) publish(repo,file,text);
+      else {
+        if (readGaps(repo).raw!==s.store.raw) throw new Error("线索表在收集期间已变化，请重试");
+        atomicWrite(file,text);
+      }
+    }
+    return {file,appended:s.newGaps.length,newGaps:s.newGaps,observeOnly:s.observeOnly,warnings:s.warnings,ruleStats:s.stats};
+  });
+}

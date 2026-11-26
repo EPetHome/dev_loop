@@ -8,8 +8,9 @@ import { projectCommand, checkWorktree, checkAttempt, clearCheck, run } from "./
 import { planE2e, e2eResult } from "./e2e.ts";
 import { clip, legacyResult, reviewTestSummary } from "./test-summary.ts";
 import { snapshot, differences } from "./snapshot.ts";
-import { executeStaticReview, piReviewer, projectReviewMaterial, windowNoteMaterial } from "./review-call.ts";
-import { Ledger, type Check, type Entry, type Outcome } from "./store.ts";
+import { executeStaticReview, extensionMaterial, piReviewer, reviewKnowledgeMaterial, windowNoteMaterial } from "./review-call.ts";
+import { snapshotProject } from "./knowledge.ts";
+import { Ledger, locked, type Check, type Entry, type Outcome } from "./store.ts";
 import { InputError } from "./card.ts";
 import { onBranch } from "./receive.ts";
 export async function prepare(l:Ledger,j:Entry):Promise<Outcome> {
@@ -18,7 +19,7 @@ export async function prepare(l:Ledger,j:Entry):Promise<Outcome> {
   }
   onBranch(t); const baseFiles=copyLocal(t); checkPin(cwd,j.sha!,Object.keys(baseFiles)); await projectCommand(t,"setup",join(l.dir,"setup.log"));
   if (!t.e2e) await snapshot(t,cwd,j.sha!,join(l.dir,"snapshot-base.json"),"scenario",{deadline:Date.now()+t.limits.测试.timeoutMin*60000});
-  return {result:"成功",baseFiles};
+  return {result:"成功",baseFiles,value:{projectKnowledgeHash:snapshotProject(t,j.sha!)}};
 }
 export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promise<Outcome> {
   const {step}=j, {sha,base,key,hashes,test,e2e,tree,files}=b, cwd=checkWorktree(l.dir), t={...l.task,worktree:cwd,baseCommit:base,test};
@@ -70,20 +71,27 @@ export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promi
     const [,lines,...p]=x.split("\t");
     return `${p.join("\t")}（${lines==="-" ? "二进制，行数不适用" : `原 ${lines} 行`}）`;
   });
-  const input=["## 提示词原文",b.prompt,"## 验收标准",b.acceptance || "无",projectReviewMaterial(t.repo,base),
+  const priorItems = prior?.value?.items as string[] | undefined, priorNumbers = prior?.value?.itemNumbers as number[] | undefined;
+  const priorMust = priorNumbers?.length && priorItems?.length===priorNumbers.length ?
+    priorItems.map((item,i)=>`第 ${priorNumbers[i]} 条：${item}`).join("\n") : previous?.todo || "无";
+  const knowledge = reviewKnowledgeMaterial(l.task,base,diff("--name-only","-z").split("\0").filter(Boolean));
+  const input=[...knowledge.migration,"## 提示词原文",b.prompt,"## 验收标准",b.acceptance || "无",...knowledge.material,...extensionMaterial(t),
     "## 本轮改动",...(previous && !same ? ["起点或需求已变化，以下为起点至交付的完整 diff。"] : []),diff("--diff-filter=d") || "（无改动）",
     "## 删除的文件",deleted.join("\n") || "无","## 新增文件",diff("--name-only","--diff-filter=A") || "无",
     "## 运行差异",diff("--name-only"),e2e ? "场景证据见复测摘要" : differences(join(l.dir,"snapshot-base.json"),join(l.dir,`snapshot-${sha}.json`)),
     "## 开发方交付说明",delivery?.note || "无",
     "## 本人答复",l.rows.filter(r=>r.type==="答复").map(r=>`${r.at}\n${r.text}`).join("\n\n") || "无",...windowNoteMaterial(l.rows),
     "## 复测结果",reviewTestSummary(test,checked.check,l.checks),...(checked.flaky ? ["不稳：同一提交复测超时、重跑通过。"] : []),
-    "## 上一轮必修",previous?.todo || "无","## 开发方回复",delivery?.note || "无",...(t.版式 ? ["## 版式草图",b.sketch,"## 交付截图",...b.images] : [])].join("\n\n");
-  const out=await executeStaticReview(t,sha,l.rows.filter(r=>r.type==="发回" && r.step==="评审" && r.count).length+1,
-    j.n,input,b.images,t.limits.开发评审.timeoutMin*60000);
+    "## 上一轮必修",priorMust,"## 开发方回复",delivery?.note || "无",...(t.版式 ? ["## 版式草图",b.sketch,"## 交付截图",...b.images] : [])].join("\n\n");
+  const round=l.rows.filter(r=>r.type==="发回" && r.step==="评审" && r.count).length+1;
+  if (knowledge.chosen.length) locked(l.dir,current=>{
+    for (const card of knowledge.chosen) current.add({type:"规则推送",channel:"review-auto",ref:j.n,sha,value:{ruleId:card.id,ruleHash:card.hash,round}});
+  });
+  const out=await executeStaticReview(t,sha,round,j.n,input,b.images,t.limits.开发评审.timeoutMin*60000,new Set(Object.keys(knowledge.hashes)));
   verify(); const r=out.review,{attempt}=checked.check;
   if (!r) return {result:"失败",kind:"重试",text:out.error,check:rec({result:"失败",detail:out.error,evidence:out.evidence,attempt})};
   const result=r.mustFix.length ? "必修" : "通过";
-  return {result,blocker:r.blocker,value:{items:r.mustFix,minor:r.minor,questions:r.questions},
+  return {result,blocker:r.blocker,value:{items:r.mustFix,itemNumbers:r.itemNumbers,minor:r.minor,questions:r.questions,ruleReceipt:r.ruleReceipt,acceptedObjections:r.acceptedObjections,round,ruleHashes:knowledge.hashes},
     check:rec({result,detail:r.mustFix.join("\n"),evidence:out.evidence,attempt})};
 }
 export async function triage(l:Ledger,j:Entry):Promise<Outcome> {

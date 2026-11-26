@@ -23,7 +23,8 @@ export type Task = Omit<Card["tasks"][number],"proofs"> & {
   proofs?: (Proof & {before:string})[]; executionId:string; dir:string; repo:string; card:string; cardHash:string; acceptance?:string;
   host:"pi"; limits:Config["limits"]; config:Config; base:string; baseCommit:string; branch:string; worktree:string;
   createdAt:string; dispatchId:string|null; after:string[];
-};
+  commonKnowledgeHash?:string; projectKnowledgeHash?:string;
+} & Pick<Card,"profile"|"profileDefinition"|"extensions">;
 export interface Hashes { promptHash:string; acceptanceHash:string; e2eHash?:string }
 export interface Check extends Hashes, ReturnType<typeof span> {
   commit:string; tree:string; step:string; result:string; evidence:string[]; detail?:string; attempt?:string; unit?:string; missingScenarios?:string[];
@@ -41,6 +42,7 @@ export interface Entry extends Partial<Job>, Partial<Outcome> {
   type:string; n:number; at:string; ref?:number; owner?:Identity; todo?:string; wait?:Wait; rule?:number; status?:string;
   sent?:number[]; ending?:string; aborted?:boolean; context?:number; error?:string; level?:"复测"|"评审"|"部署"; count?:number;
   task?:Task; batch?:string[]; deps?:string[]; limit?:number; instruction?:string; proof?:Hashes; boundTree?:string;
+  channel?:"dev-hook"|"review-auto";
 }
 export const ledgerFile = (dir:string) => join(dir,"ledger.jsonl");
 export const hasLedger = (dir:string) => existsSync(ledgerFile(dir));
@@ -50,8 +52,8 @@ export class Ledger {
   constructor(dir:string) {
     const {rows,torn}=ledgerLines<Entry>(ledgerFile(dir)); this.dir=dir; this.rows=rows; this.torn=torn;
     if (this.rows[0]?.type!=="开工" || !this.rows[0].task) throw new InputError("没有新版开工账本："+dir);
-    this.open=this.rows[0]; const t=this.open.task!, baseCommit=this.last("准备好")?.sha || this.rows.find(r=>r.type==="开始" && r.step==="准备")?.sha || "";
-    this.task={...t,baseCommit,proofs:t.proofs?.map(p=>({...p,before:p.before || baseCommit}))};
+    this.open=this.rows[0]; const t=this.open.task!, ready=this.last("准备好"), baseCommit=ready?.sha || this.rows.find(r=>r.type==="开始" && r.step==="准备")?.sha || "";
+    this.task={...t,baseCommit,projectKnowledgeHash:ready?.value?.projectKnowledgeHash,proofs:t.proofs?.map(p=>({...p,before:p.before || baseCommit}))};
   }
   last(type:string) { return this.rows.findLast(r=>r.type===type); }
   add(entry:Omit<Entry,"n"|"at">, now=Date.now()) {

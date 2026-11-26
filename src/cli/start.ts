@@ -2,6 +2,7 @@ import { mkdirSync, realpathSync, renameSync, mkdtempSync, rmSync } from "node:f
 import { basename, join, resolve } from "node:path";
 import { InputError, readCard } from "../core/card.ts";
 import { inputs, devRef } from "../core/inputs.ts";
+import { readCommonKnowledge, snapshotCommon } from "../core/knowledge.ts";
 import { allTasks, hasLedger, Ledger, locked, ledgerFile, type Task } from "../core/store.ts";
 import { publish } from "../core/view.ts";
 import { loadConfig } from "../infra/config.ts";
@@ -13,16 +14,17 @@ export function startCards(files:string[],edges:string[],words:string,dispatch?:
   if (!files.length) throw new InputError("开工需要开发卡路径");
   let drafts:(Task & {title:string})[];
   try { drafts=files.map(path=>{
-    const {file,repo,card,cardHash}=readCard(resolve(path)), {acceptance,base,after}=card, task=card.tasks[0],
+    const {file,repo,card,cardHash}=readCard(resolve(path)), {acceptance,base,after,profile,profileDefinition,extensions}=card, task=card.tasks[0],
       config=loadConfig(repo,!!task.proofs?.length,card.limits,after.includes("部署"));
     commitOf(repo,devRef); if (after.includes("推送")) gitText(repo,["remote","get-url","origin"]);
     if (after.includes("部署") && (!config.deploy?.check || !config.deploy.rollback)) throw new InputError("自动部署须登记 deploy.cmd/check/rollback");
     return {
       ...task,title:card.name,host:"pi",repo,card:file,cardHash,acceptance,base,after,config,limits:config.limits,
+      profile,profileDefinition,extensions,
       createdAt:iso(),dispatchId:dispatch || null,baseCommit:"",executionId:"",worktree:"",dir:"",branch:"",
       proofs:task.proofs?.map(p=>({...p,before:p.before || ""}))
     };
-  }); } catch(e) {throw new InputError(errorText(e));}
+  }); } catch(e) {if (e instanceof InputError) throw e; throw new InputError(errorText(e));}
   if (new Set(drafts.map(t=>t.card)).size!==drafts.length) throw new InputError("同批卡不得重复");
   const index=(s:string)=>{
     if (/^[1-9]\d*$/.test(s) && Number(s)<=drafts.length) return Number(s)-1;
@@ -37,6 +39,7 @@ export function startCards(files:string[],edges:string[],words:string,dispatch?:
     const next=deps.findIndex((d,i)=>!order.includes(i) && [...d].every(k=>order.includes(k))); if(next<0)throw new InputError("批次依赖成环"); order.push(next);
   }
   const hash=digest(JSON.stringify(drafts.map((t,i)=>{const h=inputs(t);return [t.card,t.cardHash,h.promptHash,h.acceptanceHash,[...deps[i]].sort()];})));
+  const common = readCommonKnowledge();
   let root=tasksRoot(); mkdirSync(root,{recursive:true,mode:0o700});root=realpathSync(root);
   const ids=drafts.map((t,i)=>[ascii(basename(t.repo)),ascii(t.name),hash.slice(0,12),String(i+1)].join("-")), leader=order[0];
   const receipt=(l:Ledger)=>{
@@ -57,6 +60,7 @@ export function startCards(files:string[],edges:string[],words:string,dispatch?:
       Object.assign(t,{executionId,dir,branch:"dev-loop/"+executionId,worktree:join(dir,"worktree")});
       const temp=mkdtempSync(join(root,".open-"));
       try {
+        t.commonKnowledgeHash = snapshotCommon(temp,common);
         atomicWrite(ledgerFile(temp),JSON.stringify({
           n:1,at:t.createdAt,type:"开工",task:t,text:words,todo:"按开发卡开发、验证并交付。",batch:order.map(i=>ids[i]),
           deps:[...deps[i]].map(i=>ids[i]),limit:drafts[leader].config.maxParallelCards,...(i===leader && {instruction})
