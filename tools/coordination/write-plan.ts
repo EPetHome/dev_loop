@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { closeSync, constants, linkSync, openSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { bytes, entry, hash, json, missing, mkdir, publish, type Ref } from "./files.ts";
+import { bytes, entry, hash, json, missing, mkdir, publish, Reader, time, type Ref } from "./files.ts";
 
-export interface Change { kind: "关单" | "结束提醒" | "月报" | "候选决定" | "候选确认"; to: string; from?: string; before?: string; content: string; summary: string; sources: Ref[] }
-export interface Plan { project: string; command: string; changes: Change[]; date?: string; retryOf?: string }
+export interface Change { kind: "关单" | "结束提醒" | "月报" | "候选决定" | "候选确认" | "知识变更" | "线索结算"; to: string; from?: string; before?: string; content: string; summary: string; sources: Ref[] }
+export interface Plan { project: string; command: string; changes: Change[]; date?: string; retryOf?: string; basis?: string }
 export const planId = (plan: Plan) => hash(json(plan));
 export const statePath = (root: string) => join(root, ".dev-loop-coord");
 const plans = (root: string) => join(statePath(root),"plans");
@@ -18,7 +18,11 @@ export function locked<T>(root: string, fn: () => T) {
   mkdir(root,dir);
   const current = entry(root,path);
   if (current && !current.isFile()) throw new Error("协调锁不是普通文件：" + path);
-  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  return withFdLock(openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600),fn);
+}
+// 收集与提炼落盘共用项目目录的锁；仅收集不创建额外锁文件。
+export const gapsLock = <T>(root:string,fn:()=>T) => withFdLock(openSync(root,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW),fn);
+function withFdLock<T>(fd:number,fn:()=>T) {
   try {
     // 让子进程在继承的 FD 上取锁。父进程关闭 FD（含被杀）时由内核释放，不删锁文件。
     const [command,args] = process.platform === "darwin" ? ["/usr/bin/lockf",["-t","10","3"]] : ["flock",["-x","-w","10","3"]];
@@ -41,6 +45,47 @@ export function savedPlan(root: string, id: string) {
   if (!plan) return;
   if (plan.project !== root || planId(plan) !== id) throw new Error("计划文件与预览编号不符：" + file);
   return plan;
+}
+function receipts(plan:Plan) {
+  const {project:root}=plan, dir=pathOf(root,planId(plan));
+  return plan.changes.map((_,i)=>readRecord<WriteResult>(root,receiptPath(dir,i)));
+}
+export function finishedPlan(plan: Plan) {
+  const dir=pathOf(plan.project,planId(plan)), results=receipts(plan);
+  if (results.every((r):r is WriteResult=>!!r)) return {plan:join(dir,"plan.json"),complete:results.every(r=>r.status==="applied"),results};
+}
+export function remainingChanges(plan:Plan) {
+  const root=plan.project, results=receipts(plan);
+  return plan.changes.filter((c,i)=>{
+    const result=results[i];
+    if (!result) return true;
+    if (result.status==="applied" && (!bytes(root,c.to)?.equals(Buffer.from(c.content)) || c.from && c.from!==c.to && entry(root,c.from)))
+      throw new Error("中断后已落盘的文件被改动，保留现场："+c.to);
+    return false;
+  });
+}
+export function requireArchivedApproval(plan:Plan) {
+  const id=planId(plan), root=plan.project, file=join(pathOf(root,id),"decision.original.json");
+  const record=readRecord<{planId?:string;decision?:string}>(root,file);
+  if (record?.planId!==id || record.decision!=="已批准") throw new Error("缺少已登记的本人批准原件："+file);
+}
+export function archiveApproval(plan:Plan, original:string) {
+  const root=plan.project, path=join(pathOf(root,planId(plan)),"decision.original.json"), previous=bytes(root,path);
+  if (!previous) publish(root,path,original);
+  else if (previous.toString("utf8")!==original) throw new Error("此计划已登记不同的本人决定，保留原件");
+}
+export function markDistilled(plan:Plan, now:number) {
+  const root=plan.project, path=join(pathOf(root,planId(plan)),"distilled.json");
+  if (!entry(root,path)) publish(root,path,json({planId:planId(plan),at:new Date(now).toISOString()}));
+}
+export function lastDistillation(root:string, now:number) {
+  const read=new Reader(root);
+  const times=read.list(plans(root)).flatMap(e=>{
+    if (!e.isDirectory() || !/^[a-f0-9]{64}$/.test(e.name)) return [];
+    const mark=read.doc(join(pathOf(root,e.name),"distilled.json")), at=time(mark?.at);
+    return mark?.planId===e.name && at!==undefined && at<=now ? [at] : [];
+  });
+  return times.length ? Math.max(...times) : undefined;
 }
 export function pendingPlans(root:string, dirs: string[]) {
   return dirs.filter(id => {
@@ -85,7 +130,9 @@ export function applyPlan(plan: Plan, current: Plan, afterCapture?: (change: Cha
     const fresh = current.changes.some(c=>json(c)===json(change)), captured = entry(root,original);
     const dest = entry(root,to), draft = entry(root,staged);
     const alreadyLinked = dest && draft && dest.isFile() && dest.dev === draft.dev && dest.ino === draft.ino;
-    if (alreadyLinked) {
+    if (plan.command==="提炼" && results.some(r=>r.status==="conflict") && !alreadyLinked)
+      conflict("前序知识变更冲突，未继续写入");
+    else if (alreadyLinked) {
       if (hash(bytes(root,to)!) !== hash(content)) conflict("发布后文件已被编辑，保留用户内容");
       if (from && from !== to && entry(root,from)) conflict("源路径已重新出现，未移除该文件");
     } else if (dest && (!from || from !== to || captured)) conflict("目标已存在，未覆盖：" + to);

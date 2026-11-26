@@ -23,7 +23,7 @@ function fixture(t:TestContext) {
   const args = (cmd:string,more:string[]=[])=>[cmd,"--project",repo,"--tasks-root",tasks,...more];
   const run = (cmd:string,more:string[]=[],clock=now) => {
     const report = coordinate(args(cmd,more),clock);
-    assert(typeof report !== "string"); return report;
+    assert(typeof report !== "string" && "health" in report); return report;
   };
   const apply = (cmd:string, p:ReturnType<typeof run>, options:string[]=[], clock=now) => run(cmd,[...options,"--apply",p.planId],clock);
   const batch = (name:string, root=repo, settings:Record<string,unknown>={})=>{
@@ -95,7 +95,7 @@ test("开工只复盘同项目上一批；同批多个执行、多轮及重读�
   };
   snapshot(prior);
   const first = f.run("查询");
-  for (const key of ["file:src/main.ts","scene:原单重投","stop:停下没交付"]) assert.equal(mustFind(first.candidates,c=>c.key===key).status,"信号");
+  assert.deepEqual(first.candidates,[],"旧正则信号不能自行成为待沉淀候选");
   const next = f.execution(b,"ours",now-days(3),{loop:{facts:{stops:[{at:at(now-days(3)+1000),reason:"停下没交付",message:"原话",resolvedBy:"续跑"}]},delivery:{commit,note:"收尾笔记：需补一条准备步骤"}}});
   const unrelated = f.execution(other,"unrelated",now-days(2),{root:f.other}); unrelated.reviewed(1,true,"- 不得带到 PA");
   write(join(unrelated.dir,"answers.jsonl"),"他项目残缺记录；公开查询不应尝试读它\n");
@@ -115,17 +115,24 @@ test("开工只复盘同项目上一批；同批多个执行、多轮及重读�
   assert.equal(mustFind(signals,s=>s.kind==="窗口原话").text,"请留原话\n第二行");
   assert.equal(signals.filter(s=>s.kind==="运行差异").length,1);
   assert(!JSON.stringify(opened).includes("不得带到 PA"));
-  const c = mustFind(opened.candidates,c=>c.key==="file:src/main.ts");
-  assert.equal(c.status,"候选"); assert.equal(c.occurrences.length,2); assert.deepEqual(c.occurrences[0].executions,["old","old-retry"]);
-  for (const key of ["scene:原单重投","stop:停下没交付"]) assert(mustFind(opened.candidates,c=>c.key===key).needsDecision);
+  for (const key of ["file:src/main.ts","scene:原单重投","stop:停下没交付"]) assert(signals.some(s=>s.keys.includes(key)),key);
+  assert.deepEqual(opened.candidates,[],"即使两批的正则信号相同，新候选也只能经提炼模型产生");
   assert.deepEqual(f.run("开工",args).candidates,opened.candidates);
   assert(!existsSync(join(f.repo,".dev-loop-coord")));
   assert(f.run("查询").previous?.executions[0].gaps.every(g=>g.kind!=="窗口原话"));
 });
 
-test("候选本人决定可重复登记；已批准、观测无再现、后续再现分开",t=>{
+test("已有历史候选的本人决定可重复登记；已批准、观测无再现、后续再现分开",t=>{
   const f=fixture(t), one=f.batch("one"), two=f.batch("two");
   for (const [i,b] of [one,two].entries()) f.execution(b,`seen${i}`,now-days(5-i)).reviewed(1,true,"- src/minor.ts:3 小项");
+  // 在本批切换候选来源之前就登记过的决定仍可更新、确认和观察再现。
+  for (const key of ["file:src/main.ts","file:src/minor.ts"]) {
+    const original=doc(join(f.repo,`legacy-${hash(key)}.json`),{candidate:hash(key),decision:"接受不处理",at:at(now-days(6)),reason:"历史决定"});
+    const originalHash=hash(read(original));
+    doc(join(f.repo,".dev-loop-coord","decisions",`${hash(key)}-${originalHash}.json`),{
+      candidate:hash(key),key,decision:"接受不处理",at:at(now-days(6)),reason:"历史决定",batches:[],original:{file:original},originalHash
+    });
+  }
   const candidates = f.run("查询").candidates, main = mustFind(candidates,c=>c.key==="file:src/main.ts"), minor = mustFind(candidates,c=>c.key==="file:src/minor.ts");
   const decide = (candidate:string,decision:string,landing?:string)=>{
     const file = doc(join(f.repo,`${decision}.json`),{candidate,decision,landing,at:at(now-days(3)),reason:"本人正式决定原文"}), args=["--decision",file];
@@ -676,7 +683,8 @@ test("体检支持实际 PA Markdown 与旧平铺卡；提示漏跑、脚本失�
   assert(!JSON.stringify(p).includes("secret-not-report"));
   const legacy = doc(join(f.other,"loop-cards","old.json"),{tasks:[{test:"无：没有自动测试"}]});
   const report=coordinate(["体检","--project",f.other,"--tasks-root",f.tasks,"--card",legacy],now);
-  assert(typeof report !== "string"); assert.equal(mustFind(report.health.checklist,c=>c.id==="batches").status,"齐备");
+  assert(typeof report !== "string" && "health" in report);
+  assert.equal(mustFind(report.health.checklist,c=>c.id==="batches").status,"齐备");
   assert.equal(mustFind(report.health.checklist,c=>c.id==="scripts").status,"缺少");
 });
 

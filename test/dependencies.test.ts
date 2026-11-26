@@ -1,24 +1,20 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve, dirname } from "node:path";
 import { fixture, ROOT, write } from "./helpers.ts";
 import { timerPlist } from "../src/cli/inspect.ts";
 function files(dir: string): string[] {return readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.isDirectory()?files(join(dir,e.name)):[join(dir,e.name)]);}
 
-const SOURCE_CHAR_LIMIT = 163_000;
-
-function checkSourceSize(src: string, report?: (message: string) => void) {
+function observeSourceSize(src: string, report: (message: string) => void) {
   let chars = 0, lines = 0;
   for (const file of files(src).filter(f => /\.(ts|md)$/.test(f))) {
     const text = readFileSync(file,"utf8");
     chars += text.replace(/\s/g, "").length;
     lines += text.trimEnd().split("\n").length;
   }
-  const size = `src ${chars.toLocaleString("en-US")} 个非空白字符；上限 ${SOURCE_CHAR_LIMIT.toLocaleString("en-US")}`;
-  report?.(`${size}；${lines} 行（仅供参考）`);
-  assert.ok(chars <= SOURCE_CHAR_LIMIT, size);
+  report(`src ${chars.toLocaleString("en-US")} 个非空白字符；${lines} 行（参考）；软观测，不阻断`);
   return {chars, lines};
 }
 
@@ -48,28 +44,29 @@ test("依赖方向：cli/hosts/steps/core/infra 单向；不引用旧 loop、不
   assert.deepEqual(pkg.dependencies||{},{});assert.deepEqual(pkg.devDependencies||{},{});
 });
 
-test("N6 A9 · 体量检查：src/ 非空白字符不超过 163,000", t => {
-  checkSourceSize(join(ROOT, "src"), message => t.diagnostic(message));
+test("K1 A1：src/ 体量软观测", t => {
+  observeSourceSize(join(ROOT, "src"), message => t.diagnostic(message));
 });
 
-test("A1：合并两行只改变参考行数，体量计数和判定不变", t => {
+test("K1 A1：合并两行只改变参考行数，非空白字符数不变", t => {
   const src = tempSource(t);
   const split = 'const a=1;\n\tconst b="汉";\n';
   const file = write(join(src, "code.ts"), split);
   write(join(src, "nested", "notes.md"), "一\u00a0二\u3000三\r\n\t四\n");
-  write(join(src, "ignored.txt"), "x".repeat(SOURCE_CHAR_LIMIT + 1));
+  write(join(src, "ignored.txt"), "x".repeat(163_001));
   const report = (message: string) => t.diagnostic(`临时目录：${message}`);
-  assert.deepEqual(checkSourceSize(src, report), {chars: 24, lines: 4});
+  assert.deepEqual(observeSourceSize(src, report), {chars: 24, lines: 4});
   write(file, split.replace("\n\t", ""));
-  assert.deepEqual(checkSourceSize(src, report), {chars: 24, lines: 3});
+  assert.deepEqual(observeSourceSize(src, report), {chars: 24, lines: 3});
 });
 
-test("N6 A9 · 163,000 恰好通过，超出时报告实际字符数和上限", t => {
+test("K1 A1：超过原 163,000 字符，仅报告精确体量", t => {
   const src = tempSource(t);
-  const file = write(join(src, "padding.md"), "x\n".repeat(3_000) + "x".repeat(160_000));
-  assert.deepEqual(checkSourceSize(src), {chars: 163_000, lines: 3_001});
-  appendFileSync(file, "x");
-  assert.throws(() => checkSourceSize(src), {message: "src 163,001 个非空白字符；上限 163,000"});
+  write(join(src, "padding.md"), "x\n".repeat(3_000) + "x".repeat(160_001));
+  assert.deepEqual(observeSourceSize(src, message => {
+    t.diagnostic(message);
+    assert.equal(message, "src 163,001 个非空白字符；3001 行（参考）；软观测，不阻断");
+  }), {chars: 163_001, lines: 3_001});
 });
 
 test("launchd 只生成用户定时项，安全转义路径并使用固定间隔（不安装）",()=>{

@@ -166,7 +166,8 @@ export function collect(run: Execution, project: Project) {
 export type Collected = ReturnType<typeof collect>;
 export type Decision = { candidate: string; key: string; decision: "接受不处理" | "已批准"; at: string; reason: string; landing?: string; batches: string[]; original: Ref; originalHash: string };
 export const confirmationPath = (project: Project, d: Decision) => /^[a-f0-9]{64}$/.test(d.originalHash) ? join(project.state,"confirmations",`${d.candidate}-${d.originalHash}.json`) : undefined;
-export function candidates(project: Project, history: Collected[]) {
+// 保留已登记历史决定的再现/确认；正则信号不再创建新候选，新的提案由 gaps + 提炼模型给出。
+export function registeredCandidates(project: Project, history: Collected[]) {
   const dir = join(project.state,"decisions"), decisions = new Map<string, Decision & {source: Ref}>();
   for (const e of project.read.list(dir).filter(e => e.isFile() && e.name.endsWith(".json"))) {
     const file = join(dir,e.name), value = project.read.doc(file);
@@ -180,6 +181,7 @@ export function candidates(project: Project, history: Collected[]) {
   type Group = {kinds: Set<Category>; batches: Map<string,{run: Execution; source: Ref}[]>};
   const groups = new Map<string, Group>();
   for (const h of history) if (h.run.batch) for (const s of h.signals) for (const key of s.keys) {
+    if (!decisions.has(hash(key))) continue;
     const group: Group = groups.get(key) || {kinds:new Set(), batches:new Map()}; groups.set(key,group);
     group.kinds.add(s.kind);
     const batch = h.run.batch.key, entries = group.batches.get(batch) || [];
@@ -200,10 +202,10 @@ export function candidates(project: Project, history: Collected[]) {
         kind === "运行差异" || key.startsWith("scene:") && kind === "复测失败" ? h.sceneCoverage.has(key) : h.coveredReviews.has(kind));
       if (covered) observed.set(h.run.batch!.key,h.run);
     }
-    const status = decision?.decision === "接受不处理" ? "接受不处理" : decision ? recurrence.length ? "批准后再现" : observed.size ? "已确认" : "已批准" : batches.size >= 2 ? "候选" : "信号";
+    const status = decision?.decision === "接受不处理" ? "接受不处理" : decision ? recurrence.length ? "批准后再现" : observed.size ? "已确认" : "已批准" : "历史决定缺失";
     const path = decision && confirmationPath(project,decision);
     const existing = path && project.read.get(path,()=>entry(project.root,path)?.isFile());
-    return {id, key, status, needsDecision:status === "候选" || status === "批准后再现", occurrences:appeared,
+    return {id, key, status, needsDecision:status === "批准后再现", occurrences:appeared,
       suggestedLanding:[...new Set([...kinds].map(k=>landing[k]))], decision, confirmation:existing && path ? ref(path) : null,
       recurrences:recurrence.map(e=>({execution:e.run.id, source:e.source})), observed:[...observed.entries()].map(([batch,run])=>({batch, execution:run.id, startedAt:new Date(run.started!).toISOString(), source:statusRef(run)}))};
   });

@@ -20,20 +20,45 @@ export function loadDeploy(repo: string): DeployConfig | undefined {
     return {env,cmd:cfg.cmd,check:cfg.check,rollback:cfg.rollback,timeoutMin};
   } catch (e) { throw new Error(".autoreview.json 的 deploy 不合法：" + errorText(e)); }
 }
+export interface KnowledgeConfig {
+  maxAutoInjectRules: number; indexMaxLines: number; cardMaxLines: number; maxActiveRulesPerType: number;
+  distillMinGaps: number; distillMaxDays: number; overturnedThreshold: number; overturnedRatio: number;
+  zombieZeroHitBatches: number; observeOnlyDays: number;
+  distillModel: string; distillThinking: string; distillCmd: string;
+}
 export interface Config {
   developerModel:string; developerThinking:string; reviewerModel:string; reviewerThinking:string; triageModel:string; triageThinking:string;
   retry:{times:number; delaysMin:number[]}; cardRetryBudget:number; maxParallelCards:number; newSessionAtContext:number; tickIntervalSec:number;
   notifyAutoSummary:boolean; limits:Limits; reviewerCmd:string; localFiles:string[]; setup:string; proofTestDirs?:string[];
   windowStartupSec:number; inboxIntervalMs:number; snapshotTimeoutMin:number; pushTimeoutSec:number; pushVerifyTimeoutSec:number;
-  deploy?:DeployConfig; snapshot?:string;
+  deploy?:DeployConfig; snapshot?:string; knowledge:KnowledgeConfig;
 }
 export const safeRelative = (path: unknown): path is string => typeof path === "string" && !!path && !isAbsolute(path) &&
   !path.split(/[\\/]/).some(p => p === ".." || p === ".git") && !/[\0\r\n]/.test(path);
 export const pathPatterns = (v: unknown): v is string[] => Array.isArray(v) && v.every(p => safeRelative(p) && p !== ".");
 export const inside = (root: string, file: string) => { const r = relative(root, file); return r !== ".." && !r.startsWith("../") && !isAbsolute(r); };
+function mergeKnowledge(base: KnowledgeConfig, override: unknown): KnowledgeConfig {
+  if (override !== undefined && (!isObject(override) || Object.keys(override as object).some(k => !Object.hasOwn(base,k))))
+    throw new Error("knowledge 须为对象且只含已知配置键");
+  const cfg = {...base,...override as Partial<KnowledgeConfig>};
+  for (const k of ["maxAutoInjectRules","maxActiveRulesPerType","observeOnlyDays","indexMaxLines","cardMaxLines",
+    "distillMinGaps","distillMaxDays","overturnedThreshold","zombieZeroHitBatches"] as const) {
+    const min = ["maxAutoInjectRules","maxActiveRulesPerType","observeOnlyDays"].includes(k) ? 0 : 1;
+    if (!Number.isSafeInteger(cfg[k]) || cfg[k] < min) throw new Error(`knowledge.${k} 须为 ≥${min} 的整数`);
+  }
+  if (typeof cfg.overturnedRatio !== "number" || !(cfg.overturnedRatio >= 0 && cfg.overturnedRatio <= 1))
+    throw new Error("knowledge.overturnedRatio 须在 0–1 内");
+  for (const k of ["distillModel","distillThinking"] as const)
+    if (typeof cfg[k] !== "string" || !cfg[k].trim() || /[\0\r\n]/.test(cfg[k])) throw new Error(`knowledge.${k} 须为非空单行字符串`);
+  if (cfg.distillCmd !== "" && !safeRelative(cfg.distillCmd)) throw new Error("knowledge.distillCmd 须为仓库相对可执行文件路径");
+  return cfg;
+}
+export const loadKnowledgeConfig = (repo: string) => mergeKnowledge(defaults().knowledge,projectConfig(repo)?.knowledge);
+
 export function loadConfig(repo: string, proofs = false, limits?: Partial<Limits>, autoDeploy = false): Config {
   const raw = projectConfig(repo) ?? {}, base = defaults(); if (!isObject(raw)) throw new Error(".autoreview.json 须为对象");
   const cfg = {...base,...Object.fromEntries(Object.entries(raw).filter(([k])=>Object.hasOwn(base,k))),proofTestDirs:proofs ? raw.proofTestDirs : undefined};
+  cfg.knowledge = mergeKnowledge(base.knowledge,raw.knowledge);
   cfg.retry = {...base.retry,...raw.retry}; const integer = (n: number, min: number) => Number.isSafeInteger(n) && n >= min;
   for (const key of ["developerModel","developerThinking","reviewerModel","reviewerThinking","triageModel","triageThinking","reviewerCmd","setup"] as const)
     if (typeof cfg[key] !== "string" || cfg[key].includes("\0")) throw new Error(key+" 须为字符串");

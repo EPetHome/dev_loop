@@ -1,8 +1,12 @@
 import { readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
+import { homedir } from "node:os";
 import { identity } from "../infra/exec.ts";
 import { atomicWrite, digest, ifPresent, readText } from "../infra/files.ts";
 import { wake } from "../infra/paths.ts";
+import { inside, safeRelative } from "../infra/config.ts";
+import { knowledgeFor } from "../core/knowledge.ts";
+import { hitsPath } from "../core/knowledge-format.ts";
 import { Ledger, hasLedger, locked, type Entry } from "../core/store.ts";
 import { noticeType, projectedStop, pendingStarts, state, windowStep } from "../core/state.ts";
 import { phaseView } from "../core/view.ts";
@@ -33,6 +37,7 @@ function savedNotice(raw:Buffer,n:number) {
 }
 export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clearInterval}={}) {
   const dir=env.LOOP_TASK_DIR, ref=Number(env.LOOP_WINDOW_JOB); if (!dir || !hasLedger(dir) || !ref || env.LOOP_PI_WINDOW_OWNER!==String(process.ppid)) return;
+  let rules: ReturnType<typeof knowledgeFor>["cards"] | undefined;
   let window=0, widget=0, timer:ReturnType<typeof setInterval>|undefined, sending=false, title="";
   let unsaved:{n:number; file:string; offset:number; prefix:string; partial:Buffer; frame:Buffer}|undefined;
   const content=(msg:any)=>Array.isArray(msg?.content)
@@ -55,7 +60,7 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
         || !pendingStarts(l).some(r=>r.step==="开窗口" && r.n===ref) || state(l,false).windowLive) return;
       return l.add({type:"窗口",status:"开",ref,owner:identity(),file:ctx.sessionManager.getSessionFile(),value:{id}});
     });
-    if (!opened) {ctx.shutdown?.(); return;} window=opened.n; unsaved=undefined; wake(dir,env);
+    if (!opened) {ctx.shutdown?.(); return;} window=opened.n; unsaved=undefined; rules=undefined; wake(dir,env);
     timer=every(()=>{
       try {
         const ui=ctx.hasUI && ctx.ui, l=new Ledger(dir), s=state(l,!!ui);
@@ -119,6 +124,33 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
   });
   pi.on("agent_start",()=>event({status:"忙"}));
   pi.on("input",(e,ctx)=>{ if (ctx.mode==="tui" && e.source==="interactive" && e.text) return event({type:"窗口原话",text:e.text}); });
+  pi.on("tool_result",(e,ctx)=>{
+    if (!window || e.isError || !["read","write","edit"].includes(e.toolName) || typeof e.input?.path !== "string") return;
+    const sessionFile=ctx.sessionManager.getSessionFile(), sessions=resolve(dir,"sessions");
+    if (!sessionFile || !inside(sessions,resolve(sessionFile))) return;
+    try {
+      const raw=e.input.path.replace(/^@/,"").replace(/^~(?=\/)/,homedir()), absolute=resolve(ctx.cwd,raw);
+      const path=relative(ctx.cwd,absolute), file=ifPresent(()=>realpathSync(sessionFile)) || resolve(sessionFile);
+      if (!safeRelative(path) || !inside(ctx.cwd,absolute) || !inside(sessions,file) || file===sessions ||
+          !inside(ctx.cwd,realpathSync(absolute))) return;
+      if (!rules) {
+        const l=new Ledger(dir);
+        if (ctx.cwd!==l.task.worktree) return;
+        rules=knowledgeFor(l.task).cards;
+      }
+      const matches=rules.filter(rule=>hitsPath(rule,path));
+      if (!matches.length) return;
+      const notes=locked(dir,l=>{
+        if (ctx.cwd!==l.task.worktree || l.rows.findLast(r=>r.type==="窗口" && r.status==="开")?.n!==window || projectedStop(l)) return [];
+        const seen=new Set(l.rows.filter(r=>r.type==="规则推送" && r.channel==="dev-hook" && r.file===file).map(r=>r.value.ruleId));
+        return matches.filter(rule=>!seen.has(rule.id)).map(rule=>{
+          l.add({type:"规则推送",channel:"dev-hook",file,ref:window,value:{ruleId:rule.id,ruleHash:rule.hash,triggerPath:path}});
+          return {type:"text",text:`知识 ${rule.id}（${rule.status}）：${rule.tip}\n只读卡片：${rule.file}`};
+        });
+      });
+      if (notes.length) return {content:[...e.content,...notes],structuredContent:e.structuredContent};
+    } catch (e) {console.error("dev-loop 知识提醒：",e);}
+  });
   pi.on("agent_settled",(e,ctx)=>{
     const last=ctx.sessionManager.getBranch().findLast(x=>x.message?.role==="assistant")?.message;
     const usage=ctx.getContextUsage?.()?.percent;

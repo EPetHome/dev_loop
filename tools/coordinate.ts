@@ -3,30 +3,36 @@ import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import { acceptances } from "./coordination/acceptance.ts";
-import { canonical, day, entry, hash, json, ref, str, time, type Ref } from "./coordination/files.ts";
+import { canonical, day, entry, hash, json, Reader, ref, repoPath, str, time, type Ref } from "./coordination/files.ts";
 import { health } from "./coordination/health.ts";
 import { Project } from "./coordination/history.ts";
 import { archiveText, issues, issueViews } from "./coordination/issues.ts";
 import { monthly } from "./coordination/monthly.ts";
-import { candidates, collect, confirmationPath, reportSignals, type Decision } from "./coordination/signals.ts";
+import { registeredCandidates, collect, confirmationPath, reportSignals, type Decision } from "./coordination/signals.ts";
+import { loadKnowledgeConfig } from "../src/infra/config.ts";
+import { shellQuote } from "../src/infra/paths.ts";
+import { collectGaps, distillStatus, knowledgeSignals, observeRules } from "./coordination/gaps.ts";
+import { knowledgeGate } from "./coordination/knowledge-gate.ts";
+import { distill } from "./coordination/distill.ts";
 import { applyPlan, capturedOriginals, locked, pendingPlans, planId, previewAttempt, savedPlan, type Change, type Plan, type WriteResult } from "./coordination/write-plan.ts";
 
 const loop = resolve(import.meta.dirname,"../bin/loop");
-const commands = ["开工","查询","体检","月报","候选决定"];
-const help = `node tools/coordinate.ts 开工|查询|体检|月报|候选决定 --project <项目目录>
+const commands = ["开工","查询","体检","月报","候选决定","门禁","rule-events","收集","提炼"];
+const help = `node tools/coordinate.ts 开工|查询|体检|月报|候选决定|门禁|rule-events|收集|提炼 --project <项目目录>
   --tasks-root <执行根目录>   默认 LOOP_TASKS_ROOT 或 ~/.dev-loop/tasks
   --card <开发卡>             开工时指定新卡，也可用于体检；相对路径以项目根为准
   --changed <仓库内改动路径>  可重复；含删除和重命名的旧路径
   --month YYYY-MM            月报的月份；默认本机当前月
-  --decision <本人决定.json> 候选决定：从项目内有出处的决定文件登记
+  --decision <本人决定.json> 提炼落盘的批准文件；或继续登记已有历史候选的决定
+  --cross-project <项目目录> 仅提炼时可重复；跨项目仅共享脱敏摘要及出处路径
   --acceptance-ready         已核对项目的读取器支持未确认状态，或无此读取器
   --apply <planId>           只执行此前预览的计划（体检不可写入）
-默认只读 JSON 预览，不投递、不运行项目检查。格式和 PA 接入见 README。`;
+默认只读 JSON 预览；收集仅写本机 gaps.md，提炼预览仅调用只读模型。不投递、不运行项目检查。`;
 
 function options(argv: string[]) {
   const {positionals, values} = parseArgs({args:argv,allowPositionals:true,options:{
     project:{type:"string"}, "tasks-root":{type:"string"}, card:{type:"string"}, changed:{type:"string",multiple:true}, month:{type:"string"},
-    decision:{type:"string"}, "acceptance-ready":{type:"boolean"}, apply:{type:"string"}, help:{type:"boolean"}, json:{type:"boolean"},
+    decision:{type:"string"}, "cross-project":{type:"string",multiple:true}, "acceptance-ready":{type:"boolean"}, apply:{type:"string"}, help:{type:"boolean"}, json:{type:"boolean"},
   }});
   if (values.help || !argv.length || positionals[0] === "帮助") return;
   const [command] = positionals;
@@ -34,9 +40,13 @@ function options(argv: string[]) {
   const root = realpathSync(values.project), tasks = canonical(values["tasks-root"] || process.env.LOOP_TASKS_ROOT || join(homedir(),".dev-loop/tasks"));
   if (!statSync(root).isDirectory()) throw new Error("--project 须为项目目录");
   if (values.month && (command !== "月报" || !/^\d{4}-(?:0[1-9]|1[0-2])$/.test(values.month))) throw new Error("--month 仅用于月报，格式 YYYY-MM");
-  if ((command === "候选决定") !== Boolean(values.decision)) throw new Error("候选决定须指定 --decision <本人决定.json>");
-  if (values.apply && (!/^[0-9a-f]{64}$/.test(values.apply) || command === "体检")) throw new Error("--apply 需要预览的完整 planId，体检不能写入");
-  return {command, root, tasks, card:values.card || "", changed:values.changed || [], month:values.month,
+  if (command === "候选决定" ? !values.decision : values.decision && (command !== "提炼" || !values.apply))
+    throw new Error("--decision 用于历史候选决定或提炼 --apply");
+  if (values.apply && (!/^[0-9a-f]{64}$/.test(values.apply) || ["体检","门禁","收集","rule-events"].includes(command))) throw new Error("该命令不能 --apply 或 planId 不完整");
+  if (values["cross-project"]?.length && command !== "提炼") throw new Error("--cross-project 仅用于提炼");
+  const cross = [...new Set((values["cross-project"] || []).map(p=>realpathSync(p)))].filter(p=>p!==root).sort();
+  if (cross.some(p=>!statSync(p).isDirectory())) throw new Error("--cross-project 须为项目目录");
+  return {command, root, tasks, cross, card:values.card || "", changed:values.changed || [], month:values.month,
     decision:values.decision || "", readerReady:!!values["acceptance-ready"], apply:values.apply};
 }
 type Options = NonNullable<ReturnType<typeof options>>;
@@ -48,7 +58,7 @@ function preview(o: Options, now: number, recovery?: Plan) {
   const inspection = health(project,card,o.changed), changes: Change[] = [], blocked: {source:Ref; reason:string}[] = [];
   const reviewHistory = o.command === "体检" ? [] : project.runs.map(r=>collect(r,project));
   const forOpening = o.command === "开工" ? reviewHistory.filter(h=>h.run.card !== card && h.run.batch && h.run.started !== undefined && h.run.started <= now) : reviewHistory;
-  const cs = candidates(project,forOpening), list = o.command === "体检" ? [] : issues(project,originals);
+  const cs = registeredCandidates(project,forOpening), list = o.command === "体检" ? [] : issues(project,originals);
   const month = o.month || today.slice(0,7), monthDir = join(project.state,"monthly");
   let report: ReturnType<typeof monthly> | undefined, monthlyFile: string | undefined;
   if (["开工","月报"].includes(o.command)) {
@@ -82,7 +92,7 @@ function preview(o: Options, now: number, recovery?: Plan) {
   }
   if (o.command === "候选决定") {
     const file = project.path(o.decision), text = project.read.text(file), d = project.read.doc(file);
-    const candidate = cs.find(c=>c.id === d?.candidate && (c.occurrences.length >= 2 || c.decision));
+    const candidate = cs.find(c=>c.id === d?.candidate && c.decision);
     const at = time(d?.at), reason = str(d?.reason).trim(), landing = str(d?.landing).trim();
     const decision = d?.decision;
     if (!d || !text || !candidate || !["接受不处理","已批准"].includes(str(decision)) || at === undefined || at > now || !reason || decision === "已批准" && !landing) {
@@ -100,9 +110,16 @@ function preview(o: Options, now: number, recovery?: Plan) {
   const dirs = project.read.list(join(project.state,"plans")).filter(e=>e.isDirectory() && /^[a-f0-9]{64}$/.test(e.name)).map(e=>e.name);
   const incomplete = pendingPlans(project.root,dirs);
   const plan = previewAttempt({project:project.root,command:o.command,changes,date:today});
+  const opening = o.command === "开工" ? (()=>{
+    try {
+      const cfg=loadKnowledgeConfig(o.root), s=knowledgeSignals(o.root,o.tasks,project.setting("issues","issues"),cfg,now);
+      const cmd=`node tools/coordinate.ts 提炼 --project ${shellQuote(o.root)} --tasks-root ${shellQuote(o.tasks)}`;
+      return {...distillStatus(o.root,s,cfg,now,cmd),knowledgeWarnings:[...s.warnings,...s.gate.report.warnings]};
+    } catch (e) {return {distillReady:false,knowledgeWarnings:[{message:String(e)}]};}
+  })() : {};
   return {plan, report:{protocol:"coordinate-report/1",project:project.root,command:o.command,mode:"preview",generatedAt:new Date(now).toISOString(),
     readyToLaunch:"工具不判定开工资格、不代投递",planId:planId(plan),changes:describe(changes),blocked,incomplete,
-    previous:reportSignals(forOpening,project.root),candidates:cs,issues:iv,acceptances:av.map(r=>r.view),health:inspection,
+    ...opening,previous:reportSignals(forOpening,project.root),candidates:cs,issues:iv,acceptances:av.map(r=>r.view),health:inspection,
     month:monthlyFile ? {file:monthlyFile, snapshot:report ?? null} : null,
     history:{tasksRoot:project.tasks,executions:project.runs.length,catalogComplete:project.catalogOK,query:project.query}, warnings:project.read.warnings}};
 }
@@ -111,6 +128,7 @@ const describe = (changes:Change[]) => changes.map(({kind,from,to,before,content
 export function coordinate(argv: string[], now = Date.now()) {
   const o = options(argv);
   if (!o) return help;
+  if (["门禁","收集","rule-events","提炼"].includes(o.command)) return coordinateKnowledge(o,now);
   const id = o.apply;
   if (!id) return preview(o,now).report;
   const previous = savedPlan(o.root,id);
@@ -130,10 +148,24 @@ export function coordinate(argv: string[], now = Date.now()) {
   });
 }
 
+function coordinateKnowledge(o: Options, now:number) {
+  const project=o.root, cfg=loadKnowledgeConfig(project), command=o.command;
+  if (command==="门禁") {
+    const {report}=knowledgeGate(project,cfg);
+    return {command,project,...report};
+  }
+  const local=new Reader(project), setting=str(local.doc(join(project,".dev-loop-coord.json"))?.issues), issueDir=repoPath(project,setting || "issues");
+  if (command==="收集") return {command,project,...collectGaps(project,o.tasks,issueDir,cfg,now)};
+  if (command==="提炼") return distill({...o,issues:issueDir,cfg},now,o.apply,o.decision);
+  const s=observeRules(project,o.tasks,issueDir,cfg,now);
+  return {command,project,events:s.events,stats:s.stats,warnings:[...s.warnings,...s.gate.report.warnings]};
+}
+
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(import.meta.filename)) {
   try {
     const result = coordinate(process.argv.slice(2));
     process.stdout.write(typeof result === "string" ? result + "\n" : json(result));
+    if (typeof result !== "string" && result.command === "门禁" && "ok" in result && !result.ok) process.exitCode = 1;
   } catch (e) {
     process.stderr.write(JSON.stringify({error:{category:"协调工具未执行完",raw:e instanceof Error ? e.message : String(e)}}) + "\n");
     process.exitCode = 1;

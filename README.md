@@ -58,6 +58,7 @@ bin/loop 查询 --all --brief --json
 - `tasks[].版式`：如 `{ "草图": "页面草图.md", "页面": ["首页", "结果页"] }`。交付附 `首页.png`、`结果页.png` 等截图；页面可写完整截图名。不齐不收货，只发回补图，不扣轮。评审读草图及图像。
 - `tasks[].e2e`：场景 `id`、`checks`、可选 `paths`、`dependencies`。从收货版本和 dev 的合并基点选跑（含删除、改名两端）；没设路径则每次跑。`checks` 为名字或 `{ "id": "完成通知数", "expected": 1 }`。[项目报告格式](docs/参考-运行细节.md#e2e-项目报告)。
 - `tasks[].proofs`：防复发证明，登记 `issue`、`testFiles`、`test`、`beforeActual`、`expected`、一个 `testName` 或 `scenario` / `checkpoint`。`before` 默认准备时起点，可填本地旧提交。`proofTestDirs` 在项目配置登记。[证明报告](docs/参考-运行细节.md#防复发证明报告)。
+- 可选顶层 `profile`（例如 `"后端"`）对应项目 `docs/knowledge/profiles.json` 的同名项。未填写走原白名单；填写后，`tasks[0]` 可在内核字段之外填 `cardSchema` 声明的字段。未知字段、内核重名、缺 Profile 或启用第一期预留项会在启动时拒绝。[Schema 与知识卡格式](docs/参考-运行细节.md#卡类-profile-与渐进知识)。
 
 ## 配置
 
@@ -66,7 +67,7 @@ bin/loop 查询 --all --brief --json
 - 默认开发 `gpt-6.2-sol/max`、评审 `gpt-6-astra/xhigh`、分诊 `gpt-6.2-sol/xhigh`（完整模型名见默认文件）。`retry` 默认 3 次、`delaysMin: [1,4,16]`，`cardRetryBudget: 10`；`newSessionAtContext: 0.5`；同批 `maxParallelCards: 1`；`notifyAutoSummary: true` 控制自动处理摘要。默认测试/评审/部署返修上限为 3/4/2，时限为 20/60/20 分钟。
 - `setup` 环境准备命令、`localFiles` 仓库相对路径清单；原样复制不算越界。`reviewerCmd` 为空用新开只读 Pi；覆盖时是仓库相对可执行评审脚本（参数：轮次、输入路径、会话编号）。
 - `snapshot`、`deploy.cmd/check/rollback` 为仓库相对可执行脚本；自动部署须三个均登记。`deploy.env` 为大写环境变量，不用 `LOOP_` 前缀，不写密钥。部署和推送不碰 main、不强推、不 stash/reset 用户改动。
-- 项目 `REVIEW.md` 和其中的相对链接从起点提交读取；仅凭截图验的条目不报静态必修。[项目评审规则](docs/参考-运行细节.md#项目评审规则)。开发窗口可显式加载[项目验证手册](docs/参考-运行细节.md#pi-开发验证手册)，不替代复测。
+- `knowledge` 可逐键覆盖[默认配置](config/defaults.json)；卡固定开工配置，协调工具读取当前项目配置。开发与评审从两层只读快照加载知识；起点有 `docs/knowledge/index.md` 时不再读根 `REVIEW.md`。[项目评审规则](docs/参考-运行细节.md#项目评审规则)。开发窗口可显式加载[项目验证手册](docs/参考-运行细节.md#pi-开发验证手册)，不替代复测。
 
 ## 等本人和证据
 
@@ -94,7 +95,9 @@ bin/loop 查询 --all --brief --json
 
 ## 协调工具：开工复盘、收单和体检
 
-开工前可用 `node tools/coordinate.ts 开工 --project <项目目录> --card <待开工卡>` 预览上一批信号、重复候选、关单证据和体检。`查询`、`体检`、`月报 --month YYYY-MM`、`候选决定 --decision <文件>` 同样指定项目。默认只读；经批准才在原参数后加 `--apply <planId>`。不改 PA，不代投递或上线。[输入及归档格式](docs/参考-运行细节.md#协调工具的输入和存档)。
+开工前可用 `node tools/coordinate.ts 开工 --project <项目目录> --card <待开工卡>` 只读预览上一批信号、关单证据及待沉淀条数，达阈值才显示完整提炼命令。`查询`、`体检`、`月报 --month YYYY-MM`、`候选决定 --decision <文件>`（已有历史候选）也使用 `--project`。
+
+知识子命令：`门禁` 校验知识格式并报告告警；`rule-events` 从账本与原件现算使用统计；`收集` 只去重追加本机 `gaps.md`；`提炼` 调只读模型并预览提案。只有收到本人批准、登记决定文件后，才能在原参数后加 `--apply <planId>`。不改 PA，不代投递或上线。[输入及归档格式](docs/参考-运行细节.md#协调工具的输入和存档)。
 
 ## 自检
 
@@ -104,6 +107,6 @@ bash -n bin/loop bin/pi-dev
 node test/replay-history.ts            # 只读比较现有历史执行，不调模型
 ```
 
-自检统计 `src/` 下所有 `.ts` 和 `.md` 文件去掉空白字符（JS 正则 `\s`）后的字符总数，超过 163,000 即失败；行数仅作参考。测试用临时仓库、本地裸仓库、模型 / Pi / 部署替身；不安装 launchd。每个用例用独有目录和继承的归属标记识别进程；收尾只清理本用例的进程，也核对从 `check-worktree` 启动的孤儿 worker。自检最后再次检查，发现本轮残留活进程则失败。重复启动的测试 CLI 复用临时 Node 编译缓存，随自检清理。R1 原有的 `node tools/replay-r1.ts` 另行运行，会调用真实评审、写报告，不属于自检。
+自检软观测 `src/` 下所有 `.ts` 和 `.md` 文件去掉空白字符（JS 正则 `\s`）后的字符总数及参考行数，不设体量上限；分层依赖方向与零第三方依赖仍是硬检查。测试用临时仓库、本地裸仓库、模型 / Pi / 部署替身；不安装 launchd。每个用例用独有目录和继承的归属标记识别进程；收尾只清理本用例的进程，也核对从 `check-worktree` 启动的孤儿 worker。自检最后再次检查，发现本轮残留活进程则失败。重复启动的测试 CLI 复用临时 Node 编译缓存，随自检清理。R1 原有的 `node tools/replay-r1.ts` 另行运行，会调用真实评审、写报告，不属于自检。
 
 - [新版调度需求](docs/需求-调度改为看账本补步骤.md) · [运行细节](docs/参考-运行细节.md) · [项目接入模板](docs/项目模板/README.md) · [写法](docs/写法-需求提示词与验收标准.md)

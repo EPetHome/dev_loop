@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 export type Doc = Record<string, unknown>;
@@ -42,6 +42,23 @@ export function bytes(root: string, path: string, limit = 64 * 1024 * 1024): Buf
     if (!s.isFile() || s.size > limit) throw new Error("不是普通文件或超过读取上限：" + path);
     return readFileSync(fd);
   } finally { closeSync(fd); }
+}
+// 用账本开工行定位归属，不把其他项目后续账本/评审原件读入分析。
+export function firstCommittedLine(root:string,path:string,limit=64*1024*1024) {
+  if (!entry(root,path)) return;
+  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("不是普通账本："+path);
+    const buffer=Buffer.alloc(8192), parts:Buffer[]=[];
+    for (let size=0;size<limit;) {
+      const n=readSync(fd,buffer,0,Math.min(buffer.length,limit-size),null);
+      if (!n) return;
+      const chunk=buffer.subarray(0,n), end=chunk.indexOf(10);
+      if (end>=0) return Buffer.concat([...parts,chunk.subarray(0,end)]).toString("utf8");
+      parts.push(Buffer.from(chunk)); size+=n;
+    }
+    throw new Error("开工行超过读取上限："+path);
+  } finally {closeSync(fd);}
 }
 export type Notice = { source: Ref; message: string };
 export class Reader {
