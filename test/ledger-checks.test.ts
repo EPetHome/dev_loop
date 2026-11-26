@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { changedPromptRunner, fixture, until, write, sq, PASS, MUST, ROOT, NODE, getJson, writeFixtureScript } from "./helpers.ts";
 import { Ledger, locked, checksOf, PHASES } from "../src/core/store.ts";
 import { state } from "../src/core/state.ts";
-import { jsonLines } from "../src/infra/files.ts";
+import { digest, jsonLines } from "../src/infra/files.ts";
 import { replay } from "./replay-history.ts";
 const put=(file:string,v:unknown)=>appendFileSync(file,JSON.stringify(v)+"\n");
 const text=(p:string)=>readFileSync(p,"utf8");
@@ -127,19 +127,43 @@ test("T17 · PA 回执、公开阶段、等待翻译；显式未验证意图才�
   const stopped=await f.call(["停止",x.executionId]);assert.equal(stopped.loop.phase,"已停止");assert(existsSync(x.worktree));
 });
 
-test("T18 · 未改的 coordinate 开工同时读新版上一批和旧批重复候选",async t=>{
+test("T18 · coordinate 兼读新旧执行、追踪已登记候选，不从重复定位新建候选",async t=>{
   const f=fixture(t,{reviewer:`if grep -q 'first' src/app.txt; then printf %s ${sq(MUST)}; else printf %s ${sq(PASS)}; fi`});
   const path=write(join(f.repo,"docs/batches/新版/开发卡.json"),JSON.stringify({...f.raw,name:"新版",acceptance:"../../../criteria.md",tasks:[{...f.raw.tasks[0],prompt:"../../../prompt.md"}]}));
   const incoming=write(join(f.repo,"docs/batches/待开工/开发卡.json"),text(path));
   const oldDir=join(f.root,"old"), oldCard=write(join(f.repo,"docs/batches/旧批/开发卡.json"),text(path));
   write(join(oldDir,"task.json"),JSON.stringify({executionId:"old",repo:f.repo,card:oldCard,baseCommit:f.git("rev-parse","dev"),createdAt:"2026-01-01T00:00:00Z"}));
   write(join(oldDir,"status.json"),JSON.stringify({state:"completed",loop:{phase:"完成"}}));
-  write(join(oldDir,"checks.jsonl"),JSON.stringify({step:"评审",result:"必修",detail:MUST,commit:f.git("rev-parse","dev"),endedAt:"2026-01-01T00:01:00Z",evidence:[]})+"\n");
+  const oldChecks=write(join(oldDir,"checks.jsonl"),JSON.stringify({step:"评审",result:"必修",detail:MUST,commit:f.git("rev-parse","dev"),endedAt:"2026-01-01T00:01:00Z",evidence:[]})+"\n");
   const {taskDir:dir,executionId}=await f.call(["启动",path]);await f.call(["准备",executionId]);
   change(new Ledger(dir),"first");await receiver(f,dir);await f.call(["复测",executionId]);await f.call(["评审",executionId]);
   change(new Ledger(dir),"fixed");await receiver(f,dir);await f.pump(dir,complete);
-  const out=JSON.parse(execFileSync(NODE,[join(ROOT,"tools/coordinate.ts"),"开工","--project",f.repo,"--card",incoming,"--tasks-root",f.root],{encoding:"utf8",env:f.env}));
-  assert.equal(out.protocol,"coordinate-report/1");assert.equal(out.previous.executions[0].execution,executionId);assert(out.previous.executions[0].signals.some((s:any)=>s.kind==="必修"));assert(out.candidates.some((c:any)=>c.key==="file:src/app.txt" && c.status==="候选"));
+  const opening=()=>JSON.parse(execFileSync(NODE,[join(ROOT,"tools/coordinate.ts"),"开工","--project",f.repo,"--card",incoming,"--tasks-root",f.root],{encoding:"utf8",env:f.env}));
+  const out=opening(), key="file:src/app.txt", coord=join(f.repo,".dev-loop-coord");
+  assert.equal(out.protocol,"coordinate-report/1");
+  assert.equal(out.history.executions,2);
+  const previous=out.previous.executions[0];
+  assert.equal(previous.execution,executionId);
+  const signal=previous.signals.find((s:any)=>s.kind==="必修" && s.keys.includes(key));
+  assert(signal,"新版上一批仍显示必修信号");
+  assert.deepEqual(out.candidates,[],"K1 不再把跨批同一路径直接变成候选");
+  assert.equal(out.distillReady,false);
+  assert(!existsSync(coord),"开工保持只读");
+
+  // 模拟 K1 启用前已登记的本人决定：同一批历史材料仍可用来跟踪再现。
+  const id=digest(key), approval={candidate:id,decision:"已批准",at:"2026-01-02T00:00:00Z",reason:"旧批已批准",landing:"补定向测试"};
+  const original=write(join(coord,"本人决定","旧批.json"),JSON.stringify(approval));
+  const originalHash=digest(text(original));
+  write(join(coord,"decisions",`${id}-${originalHash}.json`),JSON.stringify({...approval,key,batches:["docs/batches/旧批"],original:{file:original},originalHash}));
+  const [candidate,...others]=opening().candidates;
+  assert.deepEqual(others,[]);
+  assert.equal(candidate.id,id);
+  assert.equal(candidate.status,"批准后再现");
+  assert.deepEqual(candidate.occurrences,[
+    {batch:"docs/batches/旧批",executions:["old"],sources:[{file:oldChecks,line:1}]},
+    {batch:"docs/batches/新版",executions:[executionId],sources:[signal.source]}
+  ]);
+  assert.deepEqual(candidate.recurrences,[{execution:executionId,source:signal.source}]);
 });
 
 test("T19/T20 · 缺页面截图只发待办；补齐登记草图和两张图；普通卡不要求截图",async t=>{
