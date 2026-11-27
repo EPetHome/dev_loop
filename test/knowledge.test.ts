@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, cpSync, existsSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
@@ -19,7 +19,7 @@ const cardWithProfile = (f: ReturnType<typeof fixture>, fields: object) => write
   ...f.raw,profile:"后端",tasks:[{...f.raw.tasks[0],...fields}]
 }));
 const commit = (f: ReturnType<typeof fixture>) => {f.git("add",".");f.git("commit","-m","knowledge fixture");};
-const start = (f: ReturnType<typeof fixture>, root = ROOT) => exec(join(root,"bin/loop"),["启动",f.card,"--指令编号","same-dispatch","--json"],{
+const start = (f: ReturnType<typeof fixture>, root = ROOT, instruction = "same-dispatch") => exec(join(root,"bin/loop"),["启动",f.card,"--指令编号",instruction,"--json"],{
   cwd:f.repo,env:{...f.env,LOOP_NODE:NODE},timeout:15_000
 });
 const noStart = async (f: ReturnType<typeof fixture>, message: RegExp, category = "输入问题") => {
@@ -51,6 +51,146 @@ async function finishTurn(dir: string) {
   await until(dir,()=>windowState(dir),s=>s.busy);
   await controlPi(dir,{type:"settle"});
 }
+
+const startReceipt = async (f: ReturnType<typeof fixture>, instruction?: string) => JSON.parse((await start(f,ROOT,instruction)).stdout) as {
+  executionId:string; taskDir:string; warnings?:string[]
+};
+const queryWarnings = async (f: ReturnType<typeof fixture>, id: string) => (await f.call(["查询",id])).executions[0].warnings;
+const uncommitted = /工作区存在未提交的 `docs\/knowledge\/` 变更/;
+const snapshotFile = (dir: string, path: string) => join(dir,"knowledge/project",path);
+async function warnedOpening(f: ReturnType<typeof fixture>, task: Task, warning: string) {
+  const {opening}=await openPi(f,task);
+  assert.ok(read(join(task.dir,"summary.md")).includes(`## 告警\n\n- ${warning}\n`));
+  const index=opening.indexOf("## 适用知识（按需读取）"), tips=opening.indexOf("## 知识加载提示"), receipt=opening.indexOf("最新收货：");
+  assert.ok(index>=0 && index<tips && tips<receipt);
+  assert.ok(opening.slice(tips,receipt).includes(`- ${warning}\n`));
+  return opening;
+}
+
+test("K3 A1：未提交的通用知识告警贯通各出口，提交后新卡加载 U1", async t=>{
+  const f=fixture(t);
+  writeIndex(f.repo,"U1"); writeRule(f.repo,"U1",{types:["通用"]});
+  const first=await startReceipt(f), warning=first.warnings?.[0] ?? "";
+  assert.match(warning,uncommitted); assert.match(warning,/docs\/knowledge\/index\.md/); assert.match(warning,/docs\/knowledge\/rules\/U1\.md/);
+  assert.match(warning,/仅按起点提交快照.*未加载这些工作区改动/);
+  const prepared=await f.call(["准备",first.executionId]);
+  assert.deepEqual(prepared.knowledgeWarnings,[warning]);
+  assert.deepEqual(await queryWarnings(f,first.executionId),[warning]);
+  assert.doesNotMatch(await warnedOpening(f,new Ledger(first.taskDir).task,warning),/索引-U1/);
+  assert(!existsSync(snapshotFile(first.taskDir,"rules/U1.md")));
+
+  commit(f); write(f.card,JSON.stringify({...f.raw,name:"after knowledge commit"}));
+  const second=await startReceipt(f,"after-commit");
+  assert.notEqual(second.executionId,first.executionId); assert.equal(second.warnings,undefined);
+  assert.deepEqual((await f.call(["准备",second.executionId])).knowledgeWarnings,[]);
+  assert.equal(await queryWarnings(f,second.executionId),undefined);
+  const {opening}=await openPi(f,new Ledger(second.taskDir).task);
+  assert.match(opening,/索引-U1/); assert.doesNotMatch(opening,/## 知识加载提示/);
+  assert.deepEqual(await queryWarnings(f,first.executionId),[warning],"旧执行保留准备时的告警");
+});
+
+test("K3 A2：修改、暂存、删除均告警，快照仍取起点旧内容", async t=>{
+  const f=fixture(t), rule=writeRule(f.repo,"U1",{types:["通用"]}), deleted=writeRule(f.repo,"Deleted");
+  writeIndex(f.repo,"U1","Deleted"); appendFileSync(join(f.repo,".gitignore"),"docs/knowledge/rules/Ignored.md\n");
+  const original=read(rule); commit(f);
+  write(rule,original.replace("正文-U1","未提交版本")); rmSync(deleted);
+  const staged="practice/nested/含 空格.md";
+  f.git("add",write(knowledgePath(f.repo,staged),ruleText("Staged",{status:"🟡待验证"})));
+  writeRule(f.repo,"Ignored");
+  for (const path of [".DS_Store","rules/.gitkeep","other.md"]) write(knowledgePath(f.repo,path),"noise\n");
+
+  const receipt=await startReceipt(f), warning=receipt.warnings?.[0] ?? "";
+  assert.match(warning,uncommitted);
+  for (const path of [staged,"rules/Deleted.md","rules/U1.md"]) assert.ok(warning.includes("docs/knowledge/"+path),warning);
+  assert.doesNotMatch(warning,/\.DS_Store|\.gitkeep|other\.md|Ignored\.md/);
+  await f.call(["准备",receipt.executionId]);
+  assert.deepEqual(await queryWarnings(f,receipt.executionId),[warning]);
+  assert.equal(read(snapshotFile(receipt.taskDir,"rules/U1.md")),original);
+  assert.match(read(snapshotFile(receipt.taskDir,"rules/Deleted.md")),/正文-Deleted/);
+  assert(!existsSync(snapshotFile(receipt.taskDir,staged)));
+});
+
+test("K3 A3：漏填 Profile 在各出口列出后端、前端，选后端才加载 B1", async t=>{
+  const f=fixture(t);
+  write(knowledgePath(f.repo,"profiles.json"),JSON.stringify({profiles:{前端:{},后端:{}}}));
+  writeIndex(f.repo,"B1"); writeRule(f.repo,"B1"); commit(f);
+  const first=await startReceipt(f), warning=first.warnings?.[0] ?? "";
+  assert.match(warning,/仓库已定义 Profile（后端、前端），但本卡未填写 `profile`.*项目专属规则未生效/);
+  assert.deepEqual((await f.call(["准备",first.executionId])).knowledgeWarnings,[warning]);
+  assert.deepEqual(await queryWarnings(f,first.executionId),[warning]);
+  assert.doesNotMatch(await warnedOpening(f,new Ledger(first.taskDir).task,warning),/索引-B1/);
+
+  cardWithProfile(f,{});
+  const second=await startReceipt(f,"with-profile"); assert.equal(second.warnings,undefined);
+  assert.deepEqual((await f.call(["准备",second.executionId])).knowledgeWarnings,[]);
+  assert.equal(await queryWarnings(f,second.executionId),undefined);
+  const task=new Ledger(second.taskDir).task, {opening}=await openPi(f,task);
+  assert.match(opening,/索引-B1/); assert.doesNotMatch(opening,/## 知识加载提示/);
+  write(join(task.worktree,"src/app.txt"),"use B1\n");
+  await finishTurn(task.dir); deliver(task.dir); await settle(task.dir);
+  assert.match(read(join(task.dir,"review-input-r1.md")),/^### 硬贴规则 B1$/m);
+});
+
+test("K3 A4：仅工作区 Profile 同步拒绝且不落账，提交后同指令重投加载 B1", async t=>{
+  const f=fixture(t), path=knowledgePath(f.repo,"profiles.json"); cardWithProfile(f,{});
+  writeIndex(f.repo,"B1"); writeRule(f.repo,"B1"); writeProfile(f.repo,{});
+  await noStart(f,/无法读取 Profile「后端」：工作区存在未提交的 docs\/knowledge\/profiles\.json，请先提交到 dev 分支/);
+  rmSync(path); symlinkSync(write(join(f.base,"outside-profiles.json"),'{"profiles":{"后端":{}}}'),path);
+  await noStart(f,/dev 分支中不存在 docs\/knowledge\/profiles\.json/);
+
+  rmSync(path); writeProfile(f.repo,{}); commit(f);
+  const receipt=await startReceipt(f); assert.equal(receipt.warnings,undefined);
+  await f.call(["准备",receipt.executionId]);
+  assert.match(read(snapshotFile(receipt.taskDir,"rules/B1.md")),/正文-B1/);
+});
+
+test("K3 A4：Profile 取卡指定的本地 base，不读 dev 或工作区 Schema", t=>{
+  const f=fixture(t);
+  f.git("checkout","-b","topic"); writeProfile(f.repo,{knowledge:["起点"],cardSchema:{说明:{type:"string",required:true}}}); commit(f);
+  f.git("checkout","dev"); writeProfile(f.repo,{knowledge:["dev"]}); commit(f);
+  writeProfile(f.repo,{knowledge:["工作区"]});
+  const card=parseDevelopmentCard(JSON.stringify({...f.raw,base:"topic",profile:"后端",tasks:[{...f.raw.tasks[0],说明:"指定分支"}]}),f.card,f.repo);
+  assert.deepEqual(card.profileDefinition?.knowledge,["起点"]);
+  assert.deepEqual(card.extensions?.fields,{说明:"指定分支"});
+});
+
+test("K3 A6：普通卡和缺告警字段的旧账本均不受事后工作区改动污染", async t=>{
+  const f=fixture(t), receipt=await startReceipt(f);
+  assert.equal(receipt.warnings,undefined);
+  assert.deepEqual((await f.call(["准备",receipt.executionId])).knowledgeWarnings,[]);
+  assert.equal(await queryWarnings(f,receipt.executionId),undefined);
+  writeIndex(f.repo);
+  assert.equal(await queryWarnings(f,receipt.executionId),undefined);
+
+  const legacy=new Ledger(receipt.taskDir);
+  delete legacy.open.task!.knowledgeWarnings;
+  delete legacy.last("准备好")!.value.knowledgeWarnings;
+  write(join(receipt.taskDir,"ledger.jsonl"),legacy.rows.map(row=>JSON.stringify(row)).join("\n")+"\n");
+  assert.equal(new Ledger(receipt.taskDir).task.knowledgeWarnings,undefined);
+  assert.equal(await queryWarnings(f,receipt.executionId),undefined);
+});
+
+test("K3 A6：准备按实际起点以空数组覆盖开工告警", async t=>{
+  const f=fixture(t); writeIndex(f.repo);
+  const receipt=await startReceipt(f);
+  assert.match(receipt.warnings?.[0] ?? "",uncommitted);
+  commit(f);
+  assert.deepEqual((await f.call(["准备",receipt.executionId])).knowledgeWarnings,[]);
+  const l=new Ledger(receipt.taskDir);
+  assert.deepEqual(l.open.task?.knowledgeWarnings,receipt.warnings);
+  assert.deepEqual(l.last("准备好")?.value.knowledgeWarnings,[]);
+  assert.equal(l.task.baseCommit,f.git("rev-parse","refs/heads/dev"));
+  assert.equal(await queryWarnings(f,receipt.executionId),undefined);
+  assert.doesNotMatch(read(join(receipt.taskDir,"summary.md")),/## 告警/);
+});
+
+test("K3 不阻断：起点有坏 JSON 时不采信工作区的 Profile 候选", async t=>{
+  const f=fixture(t); write(knowledgePath(f.repo,"profiles.json"),"{broken"); commit(f);
+  writeProfile(f.repo,{});
+  const receipt=await startReceipt(f);
+  assert.equal(receipt.warnings?.length,1);
+  assert.match(receipt.warnings![0],uncommitted);
+});
 
 test("K2 A1/A2：开场与评审原样共用扩展快照；重开不重读，复测不透传", async t=>{
   const args=["--flag","原参数 含空格"], f=fixture(t,{test:`node probe.cjs ${args.map(sq).join(" ")}`});
@@ -99,7 +239,7 @@ writeFileSync(join(process.env.LOOP_TASK_DIR,"probe.json"), JSON.stringify({args
 test("K2 A3：无 Profile 与空 Schema 的开场和评审不显示扩展标题", async t=>{
   for (const withProfile of [false,true]) {
     const f=fixture(t);
-    if (withProfile) {writeProfile(f.repo,{cardSchema:{}}); cardWithProfile(f,{});}
+    if (withProfile) {writeProfile(f.repo,{cardSchema:{}}); cardWithProfile(f,{}); commit(f);}
     const x=await f.prepare(), heading=/^## 卡扩展字段$/m;
     assert.deepEqual(x.extensions,withProfile ? {fields:{},files:[]} : undefined);
     const {opening}=await openPi(f,x);
@@ -115,7 +255,7 @@ test("K2 A3：无 Profile 与空 Schema 的开场和评审不显示扩展标题"
 test("K2 A4：模板两档可用；视觉页缺文案拒绝，补齐后原指令开场送评", async t=>{
   const f=fixture(t), file="每块文案.md", body="标题：给团队的首页\n空态：还没有项目。  \n";
   write(knowledgePath(f.repo,"profiles.json"),readFileSync(join(ROOT,"docs/项目模板/项目根/docs/knowledge/profiles.json.示例")));
-  write(join(f.repo,file),body);
+  write(join(f.repo,file),body); commit(f);
   const makeCard=(profile:string,fields:object)=>JSON.stringify({...f.raw,profile,tasks:[{...f.raw.tasks[0],...fields}]});
   const regular=parseDevelopmentCard(makeCard("前端",{}),f.card,f.repo);
   assert.deepEqual(regular.profileDefinition?.knowledge,["界面"]);
@@ -148,7 +288,7 @@ test("K2 A4：模板两档可用；视觉页缺文案拒绝，补齐后原指令
 
 test("K1 A2：bin/loop 拒绝未知项；相同指令重投，迁移说明原样送评", async t=>{
   const f=fixture(t), value="  迁移步骤一\n保留 `旧值`，不用默认值。  \n";
-  writeProfile(f.repo,{knowledge:["服务"],cardSchema:{迁移说明:{type:"string",required:true}}});
+  writeProfile(f.repo,{knowledge:["服务"],cardSchema:{迁移说明:{type:"string",required:true}}}); commit(f);
   cardWithProfile(f,{迁移说明:value,未知项:true});
   await noStart(f,/未知字段.*未知项/);
   cardWithProfile(f,{迁移说明:value});
@@ -166,21 +306,21 @@ test("K1 A2：bin/loop 拒绝未知项；相同指令重投，迁移说明原样
 test("K1 T1/T2：扩展字段不得覆盖内核；三个预留键均同步报暂未实现", async t=>{
   const f=fixture(t); cardWithProfile(f,{});
   for (const key of ["版式","test"]) {
-    writeProfile(f.repo,{cardSchema:{[key]:{type:"string"}}});
+    writeProfile(f.repo,{cardSchema:{[key]:{type:"string"}}}); commit(f);
     await noStart(f,new RegExp(`${key}.*内核字段重名`));
   }
   for (const key of ["deliverChecks","deploy","acceptance"]) {
-    writeProfile(f.repo,{[key]:null});
+    writeProfile(f.repo,{[key]:null}); commit(f);
     await noStart(f,new RegExp(`${key} 暂未实现`),"不支持");
   }
 });
 
 test("K1 Profile：缺档/缺项、嵌套未知/必填、数组、仓库范围和文件内容边界", async t=>{
   const f=fixture(t); cardWithProfile(f,{});
-  await noStart(f,/无法读取 Profile.*后端/);
-  write(knowledgePath(f.repo,"profiles.json"),'{"profiles":{}}');
+  await noStart(f,/无法读取 Profile「后端」：dev 分支中不存在 docs\/knowledge\/profiles\.json/);
+  write(knowledgePath(f.repo,"profiles.json"),'{"profiles":{}}'); commit(f);
   await noStart(f,/未定义 Profile.*后端/);
-  writeProfile(f.repo,{cardSchema:{说明:{type:"object",required:true,properties:{路径:{type:"file",required:true},标签:{type:"string[]"}}}}});
+  writeProfile(f.repo,{cardSchema:{说明:{type:"object",required:true,properties:{路径:{type:"file",required:true},标签:{type:"string[]"}}}}}); commit(f);
   cardWithProfile(f,{说明:{}}); await noStart(f,/说明.路径 必填/);
   cardWithProfile(f,{说明:{路径:"prompt.md",错项:1}}); await noStart(f,/未知字段.*错项/);
   cardWithProfile(f,{说明:{路径:"prompt.md",标签:[1]}}); await noStart(f,/说明.标签 须为 string\[\]/);

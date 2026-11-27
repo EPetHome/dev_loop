@@ -6,6 +6,7 @@ import { idleSleep } from "../infra/idle-sleep.ts";
 import { state, resets, windowCommands, type CardState } from "./state.ts";
 import { Ledger, hasLedger, batchResult, type Entry, type Phase } from "./store.ts";
 import { binding, evidence } from "./inputs.ts";
+import { noE2eCommand, noTest } from "./card.ts";
 export const waitName=(r:Entry)=>r.wait==="轮数用完"
   ? r.level==="评审" ? "评审必修到上限" : r.level==="复测" ? "复测退回到上限" : "收尾没走完"
   : r.wait==="环境修不好" ? ["合入","部署","推送","释放","退回"].includes(r.step || "") ? "收尾没走完" : "复测环境未就绪"
@@ -70,14 +71,14 @@ export function report(l:Ledger,verbose=false) {
   for (const x of l.checks) durations[x.step==="复测" ? "testMs" : x.step==="评审" ? "reviewMs" : x.step==="开发" ? "developmentMs" : "selfMs"]+=x.durationMs;
   const {dir,executionId,dispatchId,createdAt,prompt,card}=t, at=rows.at(-1)?.at || createdAt,
     lastMust=rows.findLast(r=>r.type==="评审" && r.check?.result==="必修");
-  const warnings=t.e2e && /^无\s*[:：]/.test(s.b?.test || t.test) ? ["声明了 E2E 场景，却没有执行命令"] : undefined;
+  const warnings=[...(t.e2e && noTest(s.b?.test || t.test) ? [noE2eCommand] : []),...(t.knowledgeWarnings || [])];
   const status={protocol:"loop-status/1",source:{worker:"loop",instance:hostname()},executionId,dispatchId,batchId:null,
     state:stop ? "cancelled" : wait ? "input_required" : s.done && !working && !s.busy && !s.todo.some(r=>r.type==="答复") ? "completed" : "working",
     message,updatedAt:at,seq:rows.length,generation:1,
     heartbeatSec:t.config.tickIntervalSec,
     timeLimitSec:working?.step==="复测" ? t.limits.测试.timeoutMin*60 : working?.step==="评审" ? t.limits.开发评审.timeoutMin*60 : null,
     refs:{prompt,acceptance:t.acceptance || null,card},error:null,evidence:[join(dir,"summary.md"),join(dir,"checks.jsonl")],
-    actions:["查询","续跑","答复","停止","放弃"],warnings,
+    actions:["查询","续跑","答复","停止","放弃"],warnings:warnings.length ? warnings : undefined,
     loop:{phase,wait:wait ? waitName(wait) : null,commit:delivery?.commit || null,
       delivery:delivery ? {commit:delivery.commit,tree:delivery.tree,note:delivery.note,at:delivery.at} : null,
       prepared:s.ready,ready:s.ready,released,abandoned:phase==="已放弃",reused:false,
@@ -122,6 +123,7 @@ export function publish(l:Ledger,checkedAt?:number) {
     }
     const minor=l.rows.flatMap(r=>r.type==="评审" && r.value?.minor && r.value.minor!=="无" ? [r.value.minor] : []);
     const summary=[`# ${s.executionId}`,`${s.loop.phase}：${s.message}`, ...l.checks.map(c=>`- ${c.step} / ${c.result} · ${(c.durationMs/1000).toFixed(2)}s`),
+      ...(s.warnings?.length ? ["## 告警",s.warnings.map(w=>`- ${w}`).join("\n")] : []),
       ...(minor.length ? ["## 小问题",...minor] : []),
       ...(l.task.config.notifyAutoSummary ? ["自动处理："+JSON.stringify(recovery(l.rows))] : [])];
     if (s.state==="completed" && l.task.config.notifyAutoSummary) maybe(()=>batchResult(l.task,

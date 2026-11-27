@@ -5,7 +5,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
 import { fixture, write, writeFixtureScript, deliverAndSettle, PASS, sq, ROOT, NODE } from "./helpers.ts";
-import { knowledgePath, writeIndex, writeRule, ruleText, receiptText } from "./knowledge-fixtures.ts";
+import { knowledgePath, writeIndex, writeProfile, writeRule, ruleText, receiptText } from "./knowledge-fixtures.ts";
 import { digest } from "../src/infra/files.ts";
 import { coordinate } from "../tools/coordinate.ts";
 import { gapsPath, readGaps } from "../tools/coordination/gaps.ts";
@@ -44,6 +44,36 @@ function recorded(f:ReturnType<typeof fixture>, id:string, when=at, knowledgeAwa
 }
 const must=(n:number)=>"## 结论：需返修\n## 必修\n"+Array.from({length:n},(_,i)=>`${i+1}. 位置：src/app.txt:${i+1}\n   触发：重试\n   类别：①\n`).join("");
 const recheck=(body:string)=>PASS.replace("## 上轮必修复查\n无","## 上轮必修复查\n"+body);
+
+test("K3 A5：开工给出未提交与漏填 profile，门禁只告警仍为 ok",t=>{
+  const f=fixture(t); writeIndex(f.repo,"B1"); writeRule(f.repo,"B1");
+  write(knowledgePath(f.repo,"profiles.json"),JSON.stringify({profiles:{前端:{},后端:{}}}));
+  const before=f.git("status","--porcelain"), opening=subprocess(f,"开工","--card",f.card), gate=subprocess(f,"门禁");
+  assert.equal(opening.status,0,opening.stderr); assert.equal(gate.status,0,gate.stderr);
+  const {knowledgeWarnings}=JSON.parse(opening.stdout), report=JSON.parse(gate.stdout);
+  const edits=knowledgeWarnings.filter((w:any)=>w.code==="未提交");
+  assert.equal(edits.length,1,"开工只报告一条起点差异告警");
+  assert.match(edits[0].message,/工作区存在未提交的 `docs\/knowledge\/`.*docs\/knowledge\/profiles\.json/);
+  assert.match(knowledgeWarnings.find((w:any)=>w.code==="未填profile")?.message ?? "",/仓库已定义 Profile（后端、前端）.*本卡未填写 `profile`/);
+  assert.equal(report.ok,true); assert.deepEqual(report.errors,[]);
+  assert.deepEqual(report.warnings.filter((w:any)=>w.code==="未提交"),edits);
+  assert.equal(f.git("status","--porcelain"),before); assert(!existsSync(join(f.repo,".dev-loop-coord")));
+});
+
+test("K3 A5：指定卡后比较卡的 base，门禁用 dev 或回退 HEAD",t=>{
+  const f=fixture(t); f.git("checkout","-b","topic");
+  writeIndex(f.repo,"B1"); const rule=writeRule(f.repo,"B1"); writeProfile(f.repo,{});
+  f.git("add","docs/knowledge"); f.git("commit","-m","topic knowledge");
+  write(f.card,JSON.stringify({...f.raw,base:"topic"}));
+  const opening=run(f,"开工",["--card",f.card]).knowledgeWarnings;
+  assert.deepEqual(opening.map((w:any)=>w.code),["未填profile"]);
+  assert.match(opening[0].message,/Profile（后端）/);
+  const changes=()=>run(f,"门禁").warnings.filter((w:any)=>w.code==="未提交");
+  assert.equal(changes().length,1,"门禁不受卡上的 topic 覆盖");
+  f.git("branch","-m","dev","old-dev"); assert.deepEqual(changes(),[]);
+  appendFileSync(rule,"尚未提交的内容\n");
+  assert.match(changes()[0]?.message ?? "",/docs\/knowledge\/rules\/B1\.md/);
+});
 
 test("K1 A7：门禁逐项拦截体量、缺段、坏链，合规与并存告警可区分",t=>{
   const f=fixture(t), index=writeIndex(f.repo,"Valid"), card=writeRule(f.repo,"Valid");
