@@ -5,9 +5,10 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { fixture, deliver, settle, PASS, MUST, sq, ROOT, NODE, write, until, statusOf } from "./helpers.ts";
+import { fixture, deliver, settle, PASS, MUST, sq, ROOT, NODE, write, until, statusOf, getJson } from "./helpers.ts";
 import { knowledgePath, receiptText, ruleText, writeIndex, writeProfile, writeRule } from "./knowledge-fixtures.ts";
-import { Ledger } from "../src/core/store.ts";
+import { Ledger, type Task } from "../src/core/store.ts";
+import { parseDevelopmentCard } from "../src/core/card.ts";
 import { binding } from "../src/core/inputs.ts";
 import { parseReview } from "../src/core/review-parse.ts";
 import { jsonLines, digest } from "../src/infra/files.ts";
@@ -30,6 +31,120 @@ const noStart = async (f: ReturnType<typeof fixture>, message: RegExp, category 
   });
   assert(!existsSync(f.root),"拒绝时不应创建执行根目录或账本");
 };
+
+const windowState = (dir: string) => state(new Ledger(dir),false);
+async function openPi(f: ReturnType<typeof fixture>, {dir,executionId}: Task) {
+  await f.call(["开窗口",executionId]);
+  const window=windowState(dir).window;
+  assert.ok(window?.ref);
+  return {window,opening:read(join(dir,`opening-${window.ref}.md`))};
+}
+async function controlPi(dir: string, fields: {type: string; [key: string]: unknown}) {
+  const id=randomUUID(), pid=windowState(dir).window?.owner?.pid;
+  assert.ok(pid);
+  appendFileSync(join(dir,"window-control.jsonl"),JSON.stringify({id,pid,...fields})+"\n");
+  if (fields.type==="close") await until(dir,()=>windowState(dir),s=>!s.windowLive);
+  else await until(dir,()=>jsonLines<{id:string}>(join(dir,"window-control-ack.jsonl")),rows=>rows.some(row=>row.id===id));
+  return id;
+}
+async function finishTurn(dir: string) {
+  await until(dir,()=>windowState(dir),s=>s.busy);
+  await controlPi(dir,{type:"settle"});
+}
+
+test("K2 A1/A2：开场与评审原样共用扩展快照；重开不重读，复测不透传", async t=>{
+  const args=["--flag","原参数 含空格"], f=fixture(t,{test:`node probe.cjs ${args.map(sq).join(" ")}`});
+  const file="k2-note.md", value="  K2-RAW-STRING\n保留空格。  \n", body="## K2-RAW-FILE\n\n空态：没有记录。  \n";
+  const note=write(join(f.repo,file),body);
+  writeProfile(f.repo,{knowledge:["服务"],cardSchema:{开场说明:{type:"string"},材料:{type:"object",properties:{原稿:{type:"file"}}}}});
+  writeRule(f.repo,"K2-index"); writeIndex(f.repo,"K2-index");
+  write(join(f.repo,"probe.cjs"),`
+const { writeFileSync } = require("node:fs"), { join } = require("node:path");
+const markers = ${JSON.stringify(["开场说明","材料","原稿",file,"K2-RAW-STRING","K2-RAW-FILE"])};
+const hasExtension = Object.entries(process.env).some(([k, v]) => markers.some(m => k.includes(m) || v.includes(m)));
+writeFileSync(join(process.env.LOOP_TASK_DIR,"probe.json"), JSON.stringify({args:process.argv.slice(2),hasExtension}));
+`);
+  cardWithProfile(f,{开场说明:value,材料:{原稿:file}}); commit(f);
+  const x=await f.prepare();
+  const block=["## 卡扩展字段",`"开场说明"：\n\`\`\`text\n${value}\`\`\``,
+    `"材料"：\n\`\`\`json\n{\n  "原稿": "${file}"\n}\n\`\`\``, `"材料"."原稿"（文件快照）：\n\`\`\`text\n${body}\`\`\``].join("\n\n");
+  const checkOpening=(opening:string)=>{
+    assert.ok(opening.includes([read(x.prompt),read(x.acceptance!),block,"## 适用知识（按需读取）"].join("\n\n")),
+      "开场应在提示词、验收之后和知识索引之前逐字附上扩展快照");
+    assert.match(opening,/索引-K2-index/);
+    assert.doesNotMatch(opening,/K2-LATE-REPO|K2-LATE-WORKTREE/);
+  };
+  const first=await openPi(f,x); checkOpening(first.opening);
+  write(note,"K2-LATE-REPO\n"); write(join(x.worktree,file),"K2-LATE-WORKTREE\n");
+  process.kill(first.window.owner!.pid,"SIGKILL");
+  await until(x.dir,()=>windowState(x.dir),s=>!s.windowLive);
+  const resumed=await openPi(f,x);
+  assert.notEqual(resumed.window.ref,first.window.ref);
+  assert.equal(resumed.window.file,first.window.file); checkOpening(resumed.opening);
+  await until(x.dir,()=>windowState(x.dir),s=>s.busy);
+  await controlPi(x.dir,{type:"settle",reason:"error",error:"context_length_exceeded"});
+  await controlPi(x.dir,{type:"close"});
+  const fresh=await openPi(f,x);
+  assert.notEqual(fresh.window.file,first.window.file); checkOpening(fresh.opening);
+
+  write(join(x.worktree,file),body); write(join(x.worktree,"src/app.txt"),"K2 delivery\n");
+  await finishTurn(x.dir); deliver(x.dir); await settle(x.dir);
+  const review=read(join(x.dir,"review-input-r1.md"));
+  assert.ok(review.includes(block+"\n\n## 本轮改动"));
+  assert.doesNotMatch(review,/K2-LATE-REPO|K2-LATE-WORKTREE/);
+  assert.deepEqual(getJson(join(x.dir,"probe.json")),{args,hasExtension:false});
+  assert.equal(statusOf(x.dir).state,"completed");
+});
+
+test("K2 A3：无 Profile 与空 Schema 的开场和评审不显示扩展标题", async t=>{
+  for (const withProfile of [false,true]) {
+    const f=fixture(t);
+    if (withProfile) {writeProfile(f.repo,{cardSchema:{}}); cardWithProfile(f,{});}
+    const x=await f.prepare(), heading=/^## 卡扩展字段$/m;
+    assert.deepEqual(x.extensions,withProfile ? {fields:{},files:[]} : undefined);
+    const {opening}=await openPi(f,x);
+    assert.ok(opening.includes([read(x.prompt),read(x.acceptance!)].join("\n\n")));
+    assert.doesNotMatch(opening,heading);
+    write(join(x.worktree,"src/app.txt"),"compatible delivery\n");
+    await finishTurn(x.dir); deliver(x.dir); await settle(x.dir);
+    assert.doesNotMatch(read(join(x.dir,"review-input-r1.md")),heading);
+    assert.equal(statusOf(x.dir).state,"completed");
+  }
+});
+
+test("K2 A4：模板两档可用；视觉页缺文案拒绝，补齐后原指令开场送评", async t=>{
+  const f=fixture(t), file="每块文案.md", body="标题：给团队的首页\n空态：还没有项目。  \n";
+  write(knowledgePath(f.repo,"profiles.json"),readFileSync(join(ROOT,"docs/项目模板/项目根/docs/knowledge/profiles.json.示例")));
+  write(join(f.repo,file),body);
+  const makeCard=(profile:string,fields:object)=>JSON.stringify({...f.raw,profile,tasks:[{...f.raw.tasks[0],...fields}]});
+  const regular=parseDevelopmentCard(makeCard("前端",{}),f.card,f.repo);
+  assert.deepEqual(regular.profileDefinition?.knowledge,["界面"]);
+  assert.deepEqual(regular.extensions,{fields:{},files:[]});
+  const optional={文案补充:file,视觉覆盖:{动效:"无动效",主题说明:"沿用蓝色主题"}};
+  assert.deepEqual(parseDevelopmentCard(makeCard("前端",optional),f.card,f.repo).extensions,
+    {fields:optional,files:[{keys:["文案补充"],text:body}]});
+
+  const draft={配色与字体:"深蓝配色与系统无衬线字体",动效:"淡入 180ms；减少动态效果时禁用"};
+  write(f.card,makeCard("视觉页",{视觉规格:draft}));
+  await noStart(f,/视觉规格\.每块文案 必填/);
+  const spec={...draft,每块文案:file}, layout={草图:"sketch.md",页面:["首页"]}, sketch="草图：首页标题在项目列表上方\n";
+  write(join(f.repo,layout.草图),sketch);
+  write(f.card,makeCard("视觉页",{视觉规格:spec,版式:layout}));
+  const {taskDir,executionId}=JSON.parse((await start(f)).stdout);
+  await f.call(["准备",executionId]);
+  const x=new Ledger(taskDir).task, {opening}=await openPi(f,x);
+  assert.deepEqual(x.profileDefinition?.knowledge,["界面"]);
+  const block=["## 卡扩展字段",`"视觉规格"：\n\`\`\`json\n${JSON.stringify(spec,null,2)}\n\`\`\``,
+    `"视觉规格"."每块文案"（文件快照）：\n\`\`\`text\n${body}\`\`\``].join("\n\n");
+  assert.ok(opening.includes(block)); assert.match(opening,/截图按页面名交付：首页/);
+  write(join(x.worktree,"src/app.txt"),"visual delivery\n");
+  const shot=write(join(f.base,"首页.png"),"fixture screenshot\n");
+  await finishTurn(x.dir);
+  await f.call(["交付","--截图",shot],x.worktree,{LOOP_TASK_DIR:x.dir}); await settle(x.dir);
+  const review=read(join(x.dir,"review-input-r1.md"));
+  assert.ok(review.includes(block)); assert.ok(review.includes(sketch)); assert.match(review,/首页\.png/);
+  assert.equal(statusOf(x.dir).state,"completed");
+});
 
 test("K1 A2：bin/loop 拒绝未知项；相同指令重投，迁移说明原样送评", async t=>{
   const f=fixture(t), value="  迁移步骤一\n保留 `旧值`，不用默认值。  \n";
@@ -122,18 +237,12 @@ test("K1 A4：Pi tool_result 按会话文件去重，断线复用不再推，换
   const f=fixture(t); cardWithProfile(f,{}); writeProfile(f.repo,{});
   writeIndex(f.repo,"R1","Rother","Rretired");
   const rule=writeRule(f.repo,"R1"); writeRule(f.repo,"Rother",{types:["前端"]}); writeRule(f.repo,"Rretired",{status:"⚫已废弃"}); commit(f);
-  const x=await f.prepare(), locate=()=>state(new Ledger(x.dir),false), launch=async()=>{
-    await f.call(["开窗口",x.executionId]);
-    return locate().window!;
-  };
-  const control=async (fields: object)=>{
-    const id=randomUUID(), pid=locate().window?.owner?.pid;
-    appendFileSync(join(x.dir,"window-control.jsonl"),JSON.stringify({id,pid,...fields})+"\n");
-    await until(x.dir,()=>jsonLines<any>(join(x.dir,"window-control-ack.jsonl")),rows=>rows.some(row=>row.id===id));
+  const x=await f.prepare(), launch=()=>openPi(f,x);
+  const touch=async (toolName:string,path="src/app.txt")=>{
+    const id=await controlPi(x.dir,{type:"file-tool",toolName,path});
     return jsonLines<any>(join(x.dir,"tool-results.jsonl")).find(row=>row.id===id)?.result;
   };
-  const touch=(toolName:string,path="src/app.txt")=>control({type:"file-tool",toolName,path});
-  const first=await launch(), opening=read(join(x.dir,`opening-${first.ref}.md`));
+  const {window:first,opening}=await launch();
   assert.match(opening,/索引-R1/); assert.doesNotMatch(opening,/Rother|Rretired|正文-R1/);
   const response=await touch("read");
   assert.equal(response.content[0].text,"原工具结果"); assert.equal(response.content.length,2);
@@ -141,13 +250,12 @@ test("K1 A4：Pi tool_result 按会话文件去重，断线复用不再推，换
   assert.equal(await touch("write",join(x.worktree,"src/app.txt")),undefined);
   assert.equal(await touch("edit","./src/app.txt"),undefined);
   process.kill(first.owner!.pid,"SIGKILL");
-  await until(x.dir,locate,s=>!s.windowLive);
-  const resumed=await launch(); assert.equal(resumed.file,first.file);
+  await until(x.dir,()=>windowState(x.dir),s=>!s.windowLive);
+  const {window:resumed}=await launch(); assert.equal(resumed.file,first.file);
   assert.equal(await touch("read"),undefined);
-  await control({type:"settle",reason:"error",error:"context_length_exceeded"});
-  appendFileSync(join(x.dir,"window-control.jsonl"),JSON.stringify({id:randomUUID(),pid:resumed.owner!.pid,type:"close"})+"\n");
-  await until(x.dir,locate,s=>!s.windowLive);
-  const fresh=await launch(); assert.notEqual(fresh.file,first.file);
+  await controlPi(x.dir,{type:"settle",reason:"error",error:"context_length_exceeded"});
+  await controlPi(x.dir,{type:"close"});
+  const {window:fresh}=await launch(); assert.notEqual(fresh.file,first.file);
   assert.equal((await touch("read")).content.length,2);
   const pushed=new Ledger(x.dir).rows.filter(r=>r.type==="规则推送");
   assert.deepEqual(pushed.map(r=>r.file),[first.file,fresh.file]);

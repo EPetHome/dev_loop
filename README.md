@@ -58,7 +58,7 @@ bin/loop 查询 --all --brief --json
 - `tasks[].版式`：如 `{ "草图": "页面草图.md", "页面": ["首页", "结果页"] }`。交付附 `首页.png`、`结果页.png` 等截图；页面可写完整截图名。不齐不收货，只发回补图，不扣轮。评审读草图及图像。
 - `tasks[].e2e`：场景 `id`、`checks`、可选 `paths`、`dependencies`。从收货版本和 dev 的合并基点选跑（含删除、改名两端）；没设路径则每次跑。`checks` 为名字或 `{ "id": "完成通知数", "expected": 1 }`。[项目报告格式](docs/参考-运行细节.md#e2e-项目报告)。
 - `tasks[].proofs`：防复发证明，登记 `issue`、`testFiles`、`test`、`beforeActual`、`expected`、一个 `testName` 或 `scenario` / `checkpoint`。`before` 默认准备时起点，可填本地旧提交。`proofTestDirs` 在项目配置登记。[证明报告](docs/参考-运行细节.md#防复发证明报告)。
-- 可选顶层 `profile`（例如 `"后端"`）对应项目 `docs/knowledge/profiles.json` 的同名项。未填写走原白名单；填写后，`tasks[0]` 可在内核字段之外填 `cardSchema` 声明的字段。未知字段、内核重名、缺 Profile 或启用第一期预留项会在启动时拒绝。[Schema 与知识卡格式](docs/参考-运行细节.md#卡类-profile-与渐进知识)。
+- 可选顶层 `profile`（例如 `"后端"`）对应项目 `docs/knowledge/profiles.json` 的同名项。未填写走原白名单；填写后，`tasks[0]` 可在内核字段之外填 `cardSchema` 声明的字段。未知字段、内核重名、缺 Profile 或启用第一期预留项会在启动时拒绝。扩展字段及 `file` 原文在开工时固定，进入 Pi 开场与独立评审，不传给测试或部署命令。[Schema 与知识卡格式](docs/参考-运行细节.md#卡类-profile-与渐进知识)。
 
 ## 配置
 

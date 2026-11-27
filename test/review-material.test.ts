@@ -31,7 +31,7 @@ test("N5 · 重排只从同一必修补类别，不能改写原稿或覆盖不�
   assert.match(invalid?.minor || "", /类别：其他/);
 });
 
-const projectRules = (input: string) => input.split("## 项目评审规则\n\n")[1]?.split("\n\n## 本轮改动")[0];
+const projectRules = (input: string) => input.split("## 项目评审规则\n\n")[1]?.split(/\n\n## /)[0];
 
 test("R1 A6：评审只拼开工提交的 REVIEW.md 和仓库内相对链接全文", async t => {
   const f = fixture(t), rules = ["# 起点规则", "", "[规范](./docs/规范.md#一 \"条目\")", "[同文件](docs/./规范.md)",
