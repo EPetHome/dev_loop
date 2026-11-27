@@ -99,7 +99,15 @@ bin/loop 查询 --all --brief --json
 
 开工前可用 `node tools/coordinate.ts 开工 --project <项目目录> --card <待开工卡>` 只读预览上一批信号、关单证据及待沉淀条数，达阈值才显示完整提炼命令。指定卡时，`knowledgeWarnings` 按卡的 `base` 检查未提交知识，并提示是否漏填 `profile`。`查询`、`体检`、`月报 --month YYYY-MM`、`候选决定 --decision <文件>`（已有历史候选）也使用 `--project`。
 
-知识子命令：`门禁` 校验知识格式并报告告警；相对 `dev`（没有则用 `HEAD`）的未提交知识变更只提示，不影响 `ok`；`rule-events` 从账本与原件现算使用统计；`收集` 只去重追加本机 `gaps.md`；`提炼` 调只读模型并预览提案。只有收到本人批准、登记决定文件后，才能在原参数后加 `--apply <planId>`。不改 PA，不代投递或上线。[输入及归档格式](docs/参考-运行细节.md#协调工具的输入和存档)。
+多仓项目把 `--project` 指向伞项目根，并在该目录的 `.dev-loop-coord.json` 登记独立子仓，例如：
+
+```json
+{"repos": ["repos/server", "repos/web"]}
+```
+
+协调工具汇总伞根 `issues/` 与已登记子仓的执行记录，线索写到伞根 `.dev-loop-coord/gaps.md`。门禁与项目规则统计按仓校验；多仓提炼的 `path` 和 `from` 使用 `repos/server/docs/knowledge/...` 这样的伞根相对路径，不可跨仓提升。单仓不填 `repos`，继续使用 `docs/knowledge/...`。
+
+知识子命令：`门禁` 校验知识格式并报告告警；相对 `dev`（没有则用 `HEAD`）的未提交知识变更只提示，不影响 `ok`。`rule-events` 从账本与原件现算使用统计，连续多批开发已推送、同次评审仍引用的生效规则记为「失效/表述不清」线索，首月不淘汰。`收集` 只去重追加本机 `gaps.md`；`提炼` 调只读模型并预览提案。只有收到本人批准、登记决定文件后，才能在原参数后加 `--apply <planId>`。`体检` 认可非空的 `docs/knowledge/index.md` 或旧 `REVIEW.md`；问题单用 `知识库` 或 `docs/knowledge` 归因仍须对应的评审规则对照证明才能关单。不改 PA，不代投递或上线。[输入及归档格式](docs/参考-运行细节.md#协调工具的输入和存档)。
 
 ## 自检
 

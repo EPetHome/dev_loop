@@ -5,10 +5,12 @@ import { maybe } from "../../src/infra/files.ts";
 import { localLink, markdownLinks, proseLines } from "../../src/infra/markdown.ts";
 import type { KnowledgeConfig } from "../../src/infra/config.ts";
 import { commonKnowledge, projectKnowledge, uncommittedKnowledge } from "../../src/core/knowledge.ts";
-import { activeRule, belongsTo, coexistence, hitsPath, isCardPath, parseKnowledgeCard, retiredRule } from "../../src/core/knowledge-format.ts";
-import { bytes, entry, Reader, repoPath } from "./files.ts";
+import { activeRule, belongsTo, coexistence, hitsPath, isCardPath, parseKnowledgeCard, retiredRule, type KnowledgeCard } from "../../src/core/knowledge-format.ts";
+import { bytes, entry, inside, Reader, repoPath } from "./files.ts";
 
 export type Overlay = ReadonlyMap<string,string | undefined>;
+export type GateCard = KnowledgeCard & {file:string;repo:string|null};
+export type KnowledgePin = {repo:string;commit:string};
 const repoEnv = (repo: string) => ({...historyEnv(),GIT_CEILING_DIRECTORIES:dirname(repo)});
 export function knowledgeBase(repo: string, base = "dev") {
   const r = maybe(()=>gitTry(repo,["show-ref","--verify","--hash","--","refs/heads/"+base],repoEnv(repo)));
@@ -29,17 +31,13 @@ function hasAnchor(text: string, anchor: string) {
   }
   return false;
 }
-export function knowledgeGate(repo: string, cfg: KnowledgeConfig, overlay: Overlay = new Map(), baseCommit?: string) {
+export function knowledgeGate(repos: readonly string[], cfg: KnowledgeConfig, overlay: Overlay = new Map(), base?: KnowledgePin) {
   type Diagnostic = {file:string; message:string; code?:string; ruleId?:string; ruleHash?:string};
   const errors:Diagnostic[] = [], warnings:Diagnostic[] = [];
   const error = (file:string, message:string) => errors.push({file,message});
-  const roots = [commonKnowledge,join(repo,projectKnowledge)];
-  const cards: (ReturnType<typeof parseKnowledgeCard> & {file:string})[] = [];
-  const ids = new Map<string,string>();
-  let hasProjectIndex = false;
-  for (const [i,root] of roots.entries()) {
-    const boundary = i ? repo : dirname(commonKnowledge), edits = i ? overlay : new Map<string,string|undefined>(), read = new Reader(boundary);
-    const paths = new Set<string>();
+  function layer(repo: string|null, ids: Map<string,string>, edits: Overlay = new Map()) {
+    const boundary = repo ?? dirname(commonKnowledge), root = repo ? join(repo,projectKnowledge) : commonKnowledge;
+    const read = new Reader(boundary), paths = new Set<string>(), cards: GateCard[] = [];
     const walk = (dir:string) => {
       for (const e of read.list(dir)) {
         const file = join(dir,e.name);
@@ -55,7 +53,6 @@ export function knowledgeGate(repo: string, cfg: KnowledgeConfig, overlay: Overl
       if (content === undefined) paths.delete(file); else paths.add(file);
     }
     const index = join(root,"index.md"), indexed = paths.has(index);
-    if (i) hasProjectIndex = indexed;
     for (const file of paths) {
       const path = relative(root,file), l1 = isCardPath(path);
       if (!l1 && file !== index) continue;
@@ -67,7 +64,7 @@ export function knowledgeGate(repo: string, cfg: KnowledgeConfig, overlay: Overl
         try {
           const card = parseKnowledgeCard(text,path), previous = ids.get(card.id);
           if (previous) error(file,`规则 ID ${card.id} 重复（${previous}）`);
-          else { ids.set(card.id,file); cards.push({...card,file}); }
+          else { ids.set(card.id,file); cards.push({...card,file,repo}); }
         } catch(e) { error(file,(e as Error).message); }
         if (!indexed) error(file,"缺少 L0 index.md");
       }
@@ -83,40 +80,47 @@ export function knowledgeGate(repo: string, cfg: KnowledgeConfig, overlay: Overl
       }
     }
     for (const w of read.warnings) error(w.source.file,w.message);
+    return {cards,indexed};
   }
-  const active = cards.filter(c=>c.status===activeRule), types = new Set(active.flatMap(c=>c.cardTypes));
-  // 通用卡也占各类别的阅读预算；Profile 的标签套组会同时生效。
-  const profilePath = join(repo,projectKnowledge,"profiles.json"), profileRead = new Reader(repo);
-  const profiles = profileRead.doc(profilePath)?.profiles;
-  const groups = new Map([...types].map(type=>[type,[type]]));
-  if (profiles && typeof profiles === "object" && !Array.isArray(profiles)) for (const [name,p] of Object.entries(profiles))
-    groups.set(name,[name,...(Array.isArray(p?.knowledge) ? p.knowledge.filter((s:unknown)=>typeof s==="string") : [])]);
-  for (const [name,tags] of groups) {
-    const n = active.filter(c=>belongsTo(c,tags)).length;
-    if (n > cfg.maxActiveRulesPerType) error(roots[1],`类别「${name}」有 ${n} 张活跃规则，超过 ${cfg.maxActiveRulesPerType} 张上限`);
-  }
-  const anchored = cards.filter(c=>c.status!==retiredRule && c.globs.length);
-  if (anchored.length) {
-    const listed = gitTry(repo,["--no-optional-locks","ls-files","--cached","--others","--exclude-standard","-z"],repoEnv(repo));
-    if (listed.code) warnings.push({file:repo,message:"当前仓库文件清单不可读，不将缺失视为零匹配",code:"锚点未知"});
-    else {
-      const paths = new Set(listed.stdout.split("\0").filter(p=>p && !p.startsWith(".dev-loop-coord/")));
-      for (const [file,body] of overlay) { if (body === undefined) paths.delete(relative(repo,file)); else paths.add(relative(repo,file)); }
-      const exists = (p:string) => {
-        const file=join(repo,p);
-        try { return overlay.has(file) ? overlay.get(file)!==undefined : !!entry(repo,file)?.isFile(); }
-        catch { return false; }
-      };
-      for (const c of anchored) if (![...paths].some(p=>hitsPath(c,p) && exists(p)))
-        warnings.push({file:c.file,message:`${c.id} 的 globs 在当前仓库匹配 0 文件`,ruleId:c.id,ruleHash:c.hash,code:"僵尸/锚点失效"});
+  const ids = new Map<string,string>(), common = layer(null,ids).cards, cards = [...common];
+  for (const repo of repos) {
+    const root = join(repo,projectKnowledge), edits = new Map([...overlay].filter(([file])=>inside(repo,file)));
+    const own = layer(repo,new Map(ids),edits), applicable = [...common,...own.cards];
+    cards.push(...own.cards);
+    const active = applicable.filter(c=>c.status===activeRule), types = new Set(active.flatMap(c=>c.cardTypes));
+    // 通用卡也占各类别的阅读预算；Profile 的标签套组会同时生效。
+    const profilePath = join(root,"profiles.json"), profileRead = new Reader(repo);
+    const profiles = profileRead.doc(profilePath)?.profiles;
+    const groups = new Map([...types].map(type=>[type,[type]]));
+    if (profiles && typeof profiles === "object" && !Array.isArray(profiles)) for (const [name,p] of Object.entries(profiles))
+      groups.set(name,[name,...(Array.isArray(p?.knowledge) ? p.knowledge.filter((s:unknown)=>typeof s==="string") : [])]);
+    for (const [name,tags] of groups) {
+      const n = active.filter(c=>belongsTo(c,tags)).length;
+      if (n > cfg.maxActiveRulesPerType) error(root,`类别「${name}」有 ${n} 张活跃规则，超过 ${cfg.maxActiveRulesPerType} 张上限`);
     }
+    const anchored = applicable.filter(c=>c.status!==retiredRule && c.globs.length);
+    if (anchored.length) {
+      const listed = gitTry(repo,["--no-optional-locks","-c","core.fsmonitor=false","ls-files","--cached","--others","--exclude-standard","-z"],repoEnv(repo));
+      if (listed.code) warnings.push({file:repo,message:"当前仓库文件清单不可读，不将缺失视为零匹配",code:"锚点未知"});
+      else {
+        const paths = new Set(listed.stdout.split("\0").filter(p=>p && !p.startsWith(".dev-loop-coord/")));
+        for (const [file,body] of edits) { if (body === undefined) paths.delete(relative(repo,file)); else paths.add(relative(repo,file)); }
+        const exists = (p:string) => {
+          const file=join(repo,p);
+          try { return edits.has(file) ? edits.get(file)!==undefined : !!entry(repo,file)?.isFile(); }
+          catch { return false; }
+        };
+        for (const c of anchored) if (![...paths].some(p=>hitsPath(c,p) && exists(p)))
+          warnings.push({file:c.file,message:`${c.id} 的 globs 在当前仓库匹配 0 文件`,ruleId:c.id,ruleHash:c.hash,code:"僵尸/锚点失效"});
+      }
+    }
+    if (own.indexed) {
+      const file = join(repo,"REVIEW.md");
+      if (new Reader(repo).get(file,()=>entry(repo,file)?.isFile())) warnings.push({file,message:coexistence,code:"并存"});
+    }
+    const pin = (base?.repo===repo ? base.commit : undefined) ?? knowledgeBase(repo) ?? maybe(()=>commitOf(repo,"HEAD",repoEnv(repo)));
+    const dirty = pin && uncommittedKnowledge(repo,pin);
+    if (dirty) warnings.push(dirty);
   }
-  if (hasProjectIndex) {
-    const file = join(repo,"REVIEW.md");
-    if (new Reader(repo).get(file,()=>entry(repo,file)?.isFile())) warnings.push({file,message:coexistence,code:"并存"});
-  }
-  const pin = baseCommit ?? knowledgeBase(repo) ?? maybe(()=>commitOf(repo,"HEAD",repoEnv(repo)));
-  const dirty = pin && uncommittedKnowledge(repo,pin);
-  if (dirty) warnings.push(dirty);
   return {report:{ok:errors.length===0,errors,warnings},cards};
 }

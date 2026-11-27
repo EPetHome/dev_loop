@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { basename, dirname, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { projectKnowledge } from "../../src/core/knowledge.ts";
+import { historyEnv } from "../../src/infra/git.ts";
 import { array, entry, object, ref, sha, str, strings, type Ref } from "./files.ts";
 import { delivered, type Project } from "./history.ts";
 import { field, plain, sections } from "./markdown.ts";
@@ -48,8 +50,9 @@ function matches(file: string, pattern: string) {
 function changedPaths(project: Project, card: string, explicit: string[]) {
   if (explicit.length) return {source:"调用方提供的改动（含重命名旧名、删除路径）", paths:[...new Set(explicit.map(p=>relative(project.root,project.path(p))))]};
   const run = project.runs.findLast(r=>r.card === card), base = run?.task.baseCommit, commit = run && delivered(run);
-  if (sha(base) && sha(commit)) return project.read.get(card, () => ({source: `${base} → ${commit}`, paths:execFileSync("git", ["diff","--name-only","--no-renames","--no-ext-diff","--no-textconv","-z",base,commit,"--"],
-    {cwd:project.root,encoding:"utf8",timeout:3000,stdio:["ignore","pipe","pipe"]}).split("\0").filter(Boolean)}));
+  if (run && sha(base) && sha(commit)) return project.read.get(card, () => ({source: `${base} → ${commit}`, paths:execFileSync("git", ["diff","--name-only","--no-renames","--no-ext-diff","--no-textconv","-z",base,commit,"--"],
+    {cwd:run.repo,env:{...process.env,...historyEnv(),GIT_CEILING_DIRECTORIES:dirname(run.repo)},encoding:"utf8",timeout:3000,stdio:["ignore","pipe","pipe"]})
+    .split("\0").filter(Boolean).map(p=>join(relative(project.root,run.repo),p))}));
 }
 const groupNames = ["跑得起来","判断依据","动手工具","管理沉淀"] as const;
 const defaultLocations = {
@@ -128,8 +131,12 @@ export function health(project: Project, card: string, changed: string[]) {
   report(0,"deploy",executable(deploy.cmd) && ["check","rollback"].every(k=>deploy[k] === undefined || executable(deploy[k])) &&
     (!strings(cardDoc?.flow).includes("部署") || executable(deploy.check) && executable(deploy.rollback)),cfgPath,"部署脚本及已登记 check / rollback 是否存在并可执行");
   report(0,"test",!!str(task.test).trim() && !/^无\s*[:：]/.test(str(task.test)),chosen || project.setting("batches","docs/batches"),str(task.test).startsWith("无") ? "卡上声明："+str(task.test) : "本批开发卡 test 命令（只读，不执行）");
-  const review = project.path("REVIEW.md");
-  report(1,"review",!!project.read.text(review)?.trim(),review,"项目评审依据","需求第五节：尚无回查候选，REVIEW.md 暂缓");
+  const review = project.repos.map(repo=>[join(repo,projectKnowledge,"index.md"),join(repo,"REVIEW.md")].find(file=>project.read.text(file)?.trim()));
+  const missing = project.repos.filter((_,i)=>!review[i]);
+  const reviewSource = project.multiRepo && missing.length ? join(missing[0],projectKnowledge,"index.md") : review.find(Boolean) || project.path("REVIEW.md");
+  report(1,"review",!missing.length,reviewSource,
+    project.multiRepo && missing.length ? `缺少评审依据：${missing.map(repo=>relative(project.root,repo)).join("、")}` : "项目评审依据",
+    project.multiRepo ? "" : "需求第五节：尚无回查候选，REVIEW.md 暂缓");
   report(1,"featureMap",map.length > 0,mapFile,`${map.length} 条可识别场景`);
   report(1,"seeds",!!exists(seeds)?.isFile() || project.read.list(seeds).some(e=>!e.name.startsWith(".")),seeds,"种子数据位置（未运行）");
   const criteria = acceptance.trim() || sections(prompt).find(b=>b.title === "验收标准")?.body.trim();
@@ -141,7 +148,7 @@ export function health(project: Project, card: string, changed: string[]) {
   const agents = project.path("AGENTS.md"), issueDir = project.setting("issues","issues"), batchDir = project.setting("batches","docs/batches");
   report(3,"agents",!!project.read.text(agents)?.trim(),agents,"项目 AGENTS.md");
   report(3,"issues",!!exists(issueDir)?.isDirectory(),issueDir,"本项目问题单目录");
-  const batchHome = [batchDir, project.path("loop-cards")].find(f=>exists(f)?.isDirectory());
+  const batchHome = [...project.batchDirs()].find(f=>exists(f)?.isDirectory());
   report(3,"batches",!!batchHome,batchHome || batchDir,"批次目录（兼容 loop-cards）");
   return {card:chosen || null, featureList:listFile, featureMap:mapFile, affectedPaths:pathsChanged || null, checklist:rows, advice};
 }

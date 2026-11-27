@@ -1,7 +1,7 @@
 import { join, resolve } from "node:path";
 import { array, day, days, object, ref, str, time } from "./files.ts";
 import { official, roundOf, statusRef, taskRef, type Execution, type Project } from "./history.ts";
-import { introducedRun, readDevTip, type Issue } from "./issues.ts";
+import { introducedRun, type Issue } from "./issues.ts";
 import { links } from "./markdown.ts";
 import { facts, stops, type registeredCandidates, type Collected } from "./signals.ts";
 import type { health } from "./health.ts";
@@ -57,8 +57,8 @@ export function monthly(project: Project, month: string, today: number, history:
     return r.ledgerOK && c && official(c) && (roundOf(c) ?? 1) === 1 ? [{execution:r.id, result:c.result, source:c.source}] : [];
   });
   const rounds = reviewed.filter(r=>r.ledgerOK).map(r=>({execution:r.id, count:r.checks.filter(official).length, source:ref(join(r.dir,"checks.jsonl"))}));
-  const bugs = list.filter(issue=>issue.bug), devTip = bugs.length ? readDevTip(project) : undefined;
-  const attribution = bugs.map(issue=>({issue,binding:introducedRun(project,issue,devTip)}));
+  const devTips = new Map<string,string|undefined>();
+  const attribution = list.filter(issue=>issue.bug).map(issue=>({issue,binding:introducedRun(project,issue,devTips)}));
   const escaped = attribution.flatMap(({issue,binding})=>binding && ids.has(binding.run.id) ? [{source:ref(issue.file), execution:binding.run.id,
     introduced:issue.introduced, introducedCommit:binding.introducedCommit, deliveryCommit:binding.deliveryCommit, enteredDev:binding.entry, sources:binding.sources}] : []);
   const completed = runs.filter(r=>r.status.state === "completed");
@@ -77,7 +77,7 @@ export function monthly(project: Project, month: string, today: number, history:
       message:`独立回查在不同批次认定报过头；${c.decision?.landing || "尚未绑定规则"}，请本人核对去留。`,sources:falseMatches.map(x=>x.source)});
   }
   return {protocol:"coordinate-month/1",project:project.root,month,generatedOn:day(today), scope:"本机日历月内启动的登记执行；以生成时能读到的事实为准",
-    executions:runs.map(r=>({id:r.id,source:taskRef(r)})), unknownStart:history.length - history.filter(h=>h.run.started !== undefined).length,
+    executions:runs.map(r=>({id:r.id,source:taskRef(r),...(project.multiRepo && {repo:r.repo})})), unknownStart:history.length - history.filter(h=>h.run.started !== undefined).length,
     intervention:{...ratio(resumed.length,stopped.length,runs.length-knownStops.length,"分母：有 facts.stops 的执行；分子：至少一条 resolvedBy=续跑，包含本人确认交付"), evidence:stopped.map(r=>statusRef(r,"loop.facts.stops"))},
     flowFailures:{events:flow, byReason:Object.fromEntries(["停下没交付","模型出错","评审调用故障","外部环境故障"].map(k=>[k,flow.filter(f=>f.kind===k).length])),
       denominator:knownStops.length,unknown:runs.length-knownStops.length,basis:"按停下事件计，分母是有停下历史字段的执行；不计产品失败、仅重试未停下或主动停止"},

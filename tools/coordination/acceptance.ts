@@ -26,7 +26,7 @@ export function acceptances(project: Project, list: Issue[], now: number, openin
     // 七天只看可确认的部署；下一次开工另从已有可体验版本或已完成的执行计。
     const available = deployment.firstAvailable, readyRun = available?.run ?? batch.runs.find(r=>r.status.state === "completed");
     const observed = (success && deployment.current?.run) || batch.runs.findLast(r=>r.status.state === "completed") || readyRun;
-    const contacts = [...feedbackAt(file,text),...issueFeedback(list,batch)];
+    const contacts = [...feedbackAt(file,text),...issueFeedback(project,list,batch)];
     const actual = decisionsIn(text,file), permissions = observed ? authorizationFor(observed) : [];
     const original = text.split(/^## 协调记录：未确认（无反馈）\s*$/m,1)[0];
     const entries = original.split(/\r?\n/).flatMap((line,i) => {
