@@ -7,29 +7,65 @@ import { digest, maybe } from "../infra/files.ts";
 import { git, gitBytes, gitTry, historicalFile, historyEnv } from "../infra/git.ts";
 import { localLink, markdownLinks } from "../infra/markdown.ts";
 import { profilePath, worktreeProfileFile } from "./card.ts";
-import { activeRule, belongsTo, byId, hitsPath, isCardPath, parseKnowledgeCard, retiredRule, trialRule, type KnowledgeCard } from "./knowledge-format.ts";
+import { activeRule, belongsTo, byId, hitsPath, isCardPath, isTopicPath, parseKnowledgeCard, retiredRule, trialRule, type KnowledgeCard } from "./knowledge-format.ts";
 import type { Task } from "./store.ts";
 
 export const commonKnowledge = join(APP_ROOT,"knowledge");
 export const projectKnowledge = "docs/knowledge";
 const safePath = (path: string) => safeRelative(path) && !path.includes("\\") && posix.normalize(path) === path;
 
+function knowledgeBlobs(repo: string, commit: string, env = historyEnv()) {
+  const raw = git(repo,["ls-tree","-r","--full-tree","-z",commit,"--",projectKnowledge],env);
+  return new Map(raw.split("\0").flatMap(entry => {
+    const m = /^100(?:644|755) blob ([0-9a-f]+)\tdocs\/knowledge\/(.+)$/s.exec(entry);
+    return m && safePath(m[2]) ? [[m[2],m[1]] as const] : [];
+  }));
+}
+function matchesBlob(repo: string, path: string, blob: string, env: NodeJS.ProcessEnv) {
+  const parts = path.split("/"), name = parts.pop()!;
+  let file = repo;
+  for (const dir of ["",...parts]) {
+    file = join(file,dir);
+    if (!lstatSync(file).isDirectory()) return false;
+  }
+  file = join(file,name);
+  if (!lstatSync(file).isFile()) return false;
+  const fd = openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return false;
+    const body = gitBytes(repo,["cat-file","blob",blob],env);
+    return stat.size === body.length && readFileSync(fd).equals(body);
+  } finally {closeSync(fd);}
+}
 export function uncommittedKnowledge(repo: string, baseCommit: string) {
   const env = {...historyEnv(),GIT_CEILING_DIRECTORIES:dirname(repo)};
   const check = (args: string[], gitEnv: NodeJS.ProcessEnv = env) =>
     gitTry(repo,["--no-optional-locks","-c","core.fsmonitor=false",...args,"--",projectKnowledge],gitEnv);
-  const tracked = check(["diff","--name-only","--no-renames","--no-ext-diff","--no-textconv","-z",baseCommit]);
+  const diff = ["diff","--name-only","--no-renames","--no-ext-diff","--no-textconv","-z"];
+  const tracked = check([...diff,baseCommit]);
   // 未跟踪检查尊重用户的标准忽略规则（包括全局 excludesFile）。
   const other = check(["ls-files","--others","--exclude-standard","-z"],{
     ...env,GIT_CONFIG_GLOBAL:process.env.GIT_CONFIG_GLOBAL,GIT_CONFIG_NOSYSTEM:process.env.GIT_CONFIG_NOSYSTEM
   });
-  const prefix = projectKnowledge+"/", paths = [tracked,other].flatMap(r=>r.code===0 ? r.stdout.split("\0") : []).filter(path=>{
+  const prefix = projectKnowledge+"/", paths = (r:ReturnType<typeof check>) => (r.code===0 ? r.stdout.split("\0") : []).filter(path=>{
     const asset = path.slice(prefix.length);
-    return path.startsWith(prefix) && safePath(asset) && (asset === "index.md" || path === profilePath || isCardPath(asset));
+    return path.startsWith(prefix) && safePath(asset) && (asset === "index.md" || path === profilePath || isCardPath(asset) || isTopicPath(asset));
   });
-  const files = [...new Set(paths)].sort();
-  if (files.length) return {file:join(repo,projectKnowledge),code:"未提交",
+  const untracked = paths(other), changed = new Set([...paths(tracked),...untracked]);
+  if (untracked.length && !tracked.code) {
+    // 另一分支的索引不含副本时，diff 也可能把它当成删除。只在两端普通文件字节一致、且确无暂存改动时消去两路报告。
+    const staged = check([...diff,"--cached"]);
+    const pinned = !staged.code && maybe(()=>knowledgeBlobs(repo,baseCommit,env)), stagedPaths = new Set(paths(staged));
+    if (pinned) for (const path of untracked) {
+      const blob = pinned.get(path.slice(prefix.length));
+      if (blob && !stagedPaths.has(path) && maybe(()=>matchesBlob(repo,path,blob,env))) changed.delete(path);
+    }
+  }
+  const files = [...changed].sort(), file = join(repo,projectKnowledge), code = "未提交";
+  if (files.length) return {file,code,
     message:`工作区存在未提交的 \`docs/knowledge/\` 变更（${files.slice(0,5).join("、")}${files.length>5 ? ` 等共 ${files.length} 个` : ""}）；本次仅按起点提交快照，未加载这些工作区改动。`};
+  if (tracked.code || other.code) return {file,code,message:"无法确认工作区 `docs/knowledge/` 相对起点的变更；本次仅按起点提交快照。"};
 }
 export function missingProfileWarning(repo: string, baseCommit?: string) {
   const names = maybe(()=>{
@@ -98,17 +134,24 @@ export const readCommonKnowledge = () => diskFiles(commonKnowledge);
 export const snapshotCommon = (dir: string, files: Map<string,Buffer>) => saveSnapshot(join(dir,"knowledge/common"),files);
 export function snapshotProject(t: Task, commit: string) {
   const env = historyEnv(), files = new Map<string,Buffer>();
-  const raw = git(t.repo,["ls-tree","-r","--full-tree","-z",commit,"--",projectKnowledge],env);
-  for (const entry of raw.split("\0")) {
-    const m = /^100(?:644|755) blob ([0-9a-f]+)\tdocs\/knowledge\/(.+)$/s.exec(entry);
-    if (m && safePath(m[2])) files.set(m[2],gitBytes(t.repo,["cat-file","blob",m[1]],env));
-  }
+  for (const [path,blob] of knowledgeBlobs(t.repo,commit,env)) files.set(path,gitBytes(t.repo,["cat-file","blob",blob],env));
   return saveSnapshot(join(t.dir,"knowledge/project"),files);
 }
 
-interface Layer { root: string; hasIndex: boolean; index: string; cards: KnowledgeCard[] }
-function checkedLayer(root: string, hash?: string): Layer {
-  const empty = {root,hasIndex:false,index:"",cards:[]};
+function indexedTopics(index: string, files: Map<string,Buffer>) {
+  const topics = new Set<string>();
+  for (const link of markdownLinks(index)) {
+    // 从索引解析相对链接，不查检出区，也不把主题原文展开到开场或评审。
+    const name = maybe(()=>localLink(link)?.path);
+    if (!name || /[\\\0\r\n]/.test(name)) continue;
+    const path = posix.normalize(name), body = safePath(path) && isTopicPath(path) && files.get(path);
+    if (body && isUtf8(body) && !body.includes(0)) topics.add(path);
+  }
+  return [...topics];
+}
+interface Layer { root: string; hasIndex: boolean; index: string; cards: KnowledgeCard[]; topics: string[] }
+function checkedLayer(root: string, hash?: string, project = false): Layer {
+  const empty = {root,hasIndex:false,index:"",cards:[],topics:[]};
   if (hash === undefined) return empty; // 旧账本没有快照，保留原入口。
   const files = diskFiles(root);
   if (snapshotHash(files) !== hash) throw new Error("知识快照摘要不符："+root);
@@ -118,11 +161,12 @@ function checkedLayer(root: string, hash?: string): Layer {
     try { return [parseKnowledgeCard(bytes.toString("utf8"),path)]; }
     catch { return []; } // 门禁报告坏卡；读侧只加载合规结构。
   });
-  return {root,hasIndex:true,index:files.get("index.md")!.toString("utf8"),cards};
+  const index = files.get("index.md")!.toString("utf8");
+  return {root,hasIndex:true,index,cards,topics:project ? indexedTopics(index,files) : []};
 }
 export function knowledgeFor(t: Task) {
   const layers = [checkedLayer(join(t.dir,"knowledge/common"),t.commonKnowledgeHash),
-    checkedLayer(join(t.dir,"knowledge/project"),t.projectKnowledgeHash)];
+    checkedLayer(join(t.dir,"knowledge/project"),t.projectKnowledgeHash,true)];
   const chosen = new Map<string,{card:KnowledgeCard; layer:Layer}>();
   for (const layer of layers) for (const card of layer.cards.sort((a,b)=>byId(a.path,b.path))) chosen.set(card.id,{card,layer});
   const types = [...(t.profile ? [t.profile] : []),...(t.profileDefinition?.knowledge || [])];
@@ -150,8 +194,10 @@ function indexLabel(card: Knowledge["cards"][number]) {
 export function knowledgeIndex(knowledge: Knowledge, hits = new Set<string>(), pasted = new Set<string>()) {
   return knowledge.layers.flatMap((layer,i) => {
     const entries = knowledge.cards.filter(c => c.layer === layer);
-    if (!entries.length) return [];
+    if (!entries.length && !layer.topics.length) return [];
     return [`### ${i ? "项目" : "通用"}知识索引（L0）`, `只读快照目录：${layer.root}`,
+      ...(layer.topics.length ? [`项目索引原件：${join(layer.root,"index.md")}`,
+        ...layer.topics.map(path=>`- 主题（只作背景，不是生效规则）：${join(layer.root,path)}`)] : []),
       ...entries.map(c=>`- ${c.id}${pasted.has(c.id) ? " [已硬贴]" : hits.has(c.id) ? " [本轮命中]" : ""}${c.status===trialRule ? "（🟡仅供参考）" : ""}：${indexLabel(c)} → ${c.file}`)];
   });
 }

@@ -89,3 +89,4 @@ export function parseKnowledgeCard(text: string, path: string): KnowledgeCard {
     trigger:sentence(sections.get("触发场景")!),tip:sentence(sections.get("正确做法与豁免边界")!),text};
 }
 export const isCardPath = (p: string) => /^(?:rules|practice)\/.+\.md$/.test(p);
+export const isTopicPath = (p: string) => /^topics\/.+\.md$/.test(p);
