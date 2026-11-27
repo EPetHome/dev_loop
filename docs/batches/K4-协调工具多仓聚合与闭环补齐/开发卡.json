@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "name": "K4-协调工具多仓聚合与闭环补齐",
+  "nature": "开发",
+  "base": "dev",
+  "target": "dev",
+  "host": "pi",
+  "flow": [
+    "开发评审",
+    "测试"
+  ],
+  "tasks": [
+    {
+      "name": "K4-协调工具多仓聚合与闭环补齐",
+      "prompt": "../../prompt/提示词-K4-协调工具多仓聚合与闭环补齐.md",
+      "scope": {
+        "allow": [
+          "tools/**",
+          "test/**",
+          "README.md",
+          "docs/参考-运行细节.md",
+          "docs/项目模板/**"
+        ]
+      },
+      "test": "PATH=/Users/Admin/.hermes/node/bin:$PATH node --test test/*.test.ts"
+    }
+  ],
+  "limits": {
+    "测试": {
+      "maxRepairs": 3,
+      "timeoutMin": 20
+    },
+    "开发评审": {
+      "maxRepairs": 5,
+      "timeoutMin": 60
+    }
+  }
+}
