@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { Reader, canonical, entry, hash, object, ref, repoPath, sha, str, strings, time, type Doc, type Ref } from "./files.ts";
+import { Reader, canonical, entry, hash, object, projectRepos, ref, repoPath, sha, str, strings, time, type Doc, type Ref } from "./files.ts";
 
 export interface Check { source: Ref; step: string; result: string; commit: string; detail: string; evidence: string[]; value: Doc }
 export interface Execution {
-  id: string; dir: string; task: Doc; status: Doc; loop: Doc; started?: number; batch?: Batch; card: string;
+  id: string; dir: string; repo: string; task: Doc; status: Doc; loop: Doc; started?: number; batch?: Batch; card: string;
   checks: Check[]; ledgerOK: boolean; read: Reader;
 }
 export interface Batch { key: string; card: string; name: string; dir: string; results: string; acceptance: string; runs: Execution[] }
@@ -22,6 +22,7 @@ export class Project {
   tasks: string;
   read: Reader;
   config: Doc;
+  repos: string[];
   state: string;
   runs: Execution[] = [];
   batches: Batch[] = [];
@@ -30,6 +31,7 @@ export class Project {
   constructor(root: string, tasks: string, loop: string) {
     this.root = root; this.state = join(root, ".dev-loop-coord"); this.tasks = tasks;
     this.read = new Reader(root); this.config = this.read.doc(join(root, ".dev-loop-coord.json")) || {};
+    this.repos = projectRepos(root,this.config);
     this.query = {source: `${loop} 查询 --brief --json`, available: false, matched: 0};
     const index = new Reader(tasks);
     const catalogue = index.list(tasks);
@@ -38,7 +40,8 @@ export class Project {
       const dir = join(tasks, e.name), path = join(dir, "task.json");
       const task = index.doc(path), repo = str(task?.repo);
       if (!task || !isAbsolute(repo)) { this.catalogOK = false; continue; }
-      if (index.get(path, () => canonical(repo)) !== root) continue;
+      const owner = index.get(path, () => canonical(repo));
+      if (!owner || !this.repos.includes(owner)) continue;
       if (task.executionId !== e.name) { this.read.warn(path, "登记执行编号与目录不一致"); this.catalogOK = false; continue; }
       const read = new Reader(dir, this.read.warnings), statusPath = join(dir, "status.json");
       const status = read.doc(statusPath);
@@ -58,7 +61,7 @@ export class Project {
       });
       const ownStatus = status?.executionId === e.name ? status : {};
       const state = object(ownStatus.loop);
-      this.runs.push({id: e.name, dir, task, status: ownStatus, loop: state, card: safeCard || "", checks, ledgerOK, read});
+      this.runs.push({id: e.name, dir, repo:owner, task, status: ownStatus, loop: state, card: safeCard || "", checks, ledgerOK, read});
     }
     if (!this.catalogOK) this.read.warn(tasks, "执行索引部分不可读；未猜测归属，缺失不能视为没有");
     for (const run of this.runs) run.started = time(run.task.createdAt) ?? time(object(run.loop.facts).startedAt);
@@ -76,11 +79,16 @@ export class Project {
     }
     return this.path(fallback);
   }
+  get multiRepo() { return this.repos[0] !== this.root; }
+  batchDirs() {
+    return new Set([this.setting("batches","docs/batches"),this.path("loop-cards"),
+      ...this.repos.filter(repo=>repo!==this.root).flatMap(repo=>[join(repo,"docs/batches"),join(repo,"loop-cards")])]);
+  }
   private publicStatus(loop: string, run: Execution) {
     this.query.execution = run.id;
     try {
       // 只查询本项目最新执行。--all 还会读取其他项目的答复/活动工作区，不作为项目复盘入口。
-      const text = execFileSync(loop, ["查询", "--brief", "--json"], {cwd: this.root, encoding: "utf8", timeout: 12000, maxBuffer: 8 * 1024 * 1024,
+      const text = execFileSync(loop, ["查询", "--brief", "--json"], {cwd: str(run.task.repo), encoding: "utf8", timeout: 12000, maxBuffer: 8 * 1024 * 1024,
         env: {...process.env, LOOP_NODE:process.execPath, LOOP_TASKS_ROOT: this.tasks, LOOP_TASK_DIR: run.dir}, stdio:["ignore","pipe","pipe"]});
       const result = object(JSON.parse(text)), s = object(Array.isArray(result.executions) && result.executions[0]);
       if (result.complete !== true || s.executionId !== run.id || object(s.refs).card !== run.task.card) throw new Error("公开查询未返回登记的执行");
@@ -107,8 +115,7 @@ export class Project {
       }
       return batch;
     };
-    const roots = new Set([this.setting("batches", "docs/batches"), this.path("loop-cards")]);
-    for (const dir of roots) for (const child of this.read.list(dir)) {
+    for (const dir of this.batchDirs()) for (const child of this.read.list(dir)) {
       const path = join(dir, child.name);
       if (child.isDirectory() && this.read.list(path).some(e => ["开发卡.json", "验收.md", "结果.md"].includes(e.name) && e.isFile())) add(join(path, "开发卡.json"));
       if (child.isFile() && /\.json$/.test(child.name) && this.read.doc(path)?.version === 1) add(path);
@@ -234,18 +241,19 @@ function compensatedDeployment(project: Project, ledgers: DeploymentLedger[], cu
   const evidence = trial ? [trial,rollback] : [rollback];
   if (!trial || !deployedOK(trial) || trial.commit !== rollback.commit || trial.evidenceDir !== rollback.evidenceDir) return {evidence};
 
-  // 登记能指向前序版本，但不证明中间的部署都已回退。把本项目整段流水与登记一并核对。
+  // 登记能指向前序版本，但不证明中间的部署都已回退。只核对同一部署仓库的整段流水。
   const file = join(project.tasks,`.deployed-${hash(str(run.task.repo)).slice(0,20)}.json`);
   const marker = new Reader(project.tasks,project.read.warnings).doc(file);
   if (!sha(marker?.commit) || !isAbsolute(str(marker?.evidenceDir))) return {evidence};
-  const owner = ledgers.find(l=>l.run.id === marker.executionId);
+  const owner = ledgers.find(l=>l.run.repo === run.repo && l.run.id === marker.executionId);
   if (!owner?.run.ledgerOK) return {evidence};
   const matching = owner.records.flatMap((d,i)=>d.bound && deployedOK(d) && d.commit === marker.commit && d.evidenceDir === marker.evidenceDir ? [i] : []);
   if (matching.length !== 1) return {evidence};
   const prior = deploymentPoint(owner,matching[0]), event = prior.event;
   if (event === trial || !earlier(prior,current)) return {evidence};
-  const otherRuns = project.runs.filter(r=>r.batch !== run.batch).map(r=>({run:r,records:deployments(project,r.batch,r,true)}));
-  const relevant = [...ledgers,...otherRuns].flatMap(l=>l.records.flatMap((d,i)=>{
+  const sameRepo = ledgers.filter(l=>l.run.repo === run.repo);
+  const otherRuns = project.runs.filter(r=>r.repo === run.repo && r.batch !== run.batch).map(r=>({run:r,records:deployments(project,r.batch,r,true)}));
+  const relevant = [...sameRepo,...otherRuns].flatMap(l=>l.records.flatMap((d,i)=>{
     if (d === event) return [];
     const point = deploymentPoint(l,i);
     return earlier(point,prior) ? [] : [point];

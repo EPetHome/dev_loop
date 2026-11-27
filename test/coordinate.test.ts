@@ -688,6 +688,68 @@ test("体检支持实际 PA Markdown 与旧平铺卡；提示漏跑、脚本失�
   assert.equal(mustFind(report.health.checklist,c=>c.id==="scripts").status,"缺少");
 });
 
+test("K4 A1：月报取各子仓 dev 历史，开工与查询区分同名批次和旧平铺卡",t=>{
+  const f=fixture(t), names=["repos/server","repos/web"], [server,web]=names.map(name=>join(f.repo,name));
+  doc(join(f.repo,".dev-loop-coord.json"),{repos:names,batches:"batch-overrides"});
+  const rootLegacy=write(join(f.repo,"batch-overrides","root","验收.md"),"状态：待验\n");
+  const flat=doc(join(web,"loop-cards","legacy.json"),{version:1}); write(join(web,"loop-cards","legacy-验收.md"),"状态：待验收\n");
+  const recorded = [server,web].map((repo,i)=>{
+    const b=f.batch("同名",repo), file=join(repo,"app.txt"), id=i===0 ? "server-exec" : "web-exec";
+    const git=(...args:string[])=>f.git("-C",repo,"-c","user.name=Coord Test","-c","user.email=coord@example.invalid",...args);
+    git("init","--template=","-b","dev");
+    const save=(text:string)=>{write(file,text);git("add","app.txt");git("commit","-m",text.trim());return git("rev-parse","HEAD");};
+    const start=save(`base ${id}\n`);
+    if (i===1) git("switch","-c","topic");
+    const final=save(`delivery ${id}\n`);
+    const r=f.execution(b,id,now-days(2-i),{root:repo,task:{baseCommit:start},loop:{commit:final,delivery:{commit:final}}});
+    r.check("复测","失败",{commit:start}); r.check("复测","通过",{commit:final}); r.check("评审","通过",{commit:final});
+    write(b.acceptance,"状态：待验\n");
+    const issue=write(join(f.repo,"issues",`【bug】${id}.md`),`# 漏网\n状态：待修复\n关联批次：[同名](<../${names[i]}/docs/batches/同名/开发卡.json>)\n引入批次：\`${id}\` + \`${start.slice(0,7)}\`\n本该拦住：拦不住，外部临时变更\n`);
+    return {b,id,issue,final,start};
+  });
+  f.execution(f.batch("同名",f.other),"outside",now-1,{root:f.other}).pass();
+  const p=f.run("月报"), m=p.month?.snapshot;
+  assert(m); assert.deepEqual(m.executions.map(e=>[e.id,e.repo]),[["server-exec",server],["web-exec",web]]);
+  assert.deepEqual([p.history.query.execution,p.history.query.available],["web-exec",true]);
+  assert.equal(m.acceptanceBacklog,4);
+  assert.equal(m.escapes.count,1); assert.equal(m.escapes.unknownAttribution,1);
+  const {enteredDev,introducedCommit}=m.escapes.evidence[0];
+  assert.equal(introducedCommit,recorded[0].start);
+  assert.deepEqual(enteredDev,{kind:"dev 历史",commit:recorded[0].final,source:{file:server,field:"refs/heads/dev"}});
+  const q=f.run("查询"), o=f.run("开工",["--card",recorded[1].b.card]);
+  assert.equal(o.previous?.batch,"repos/server/docs/batches/同名");
+  assert.equal(q.previous?.batch,"repos/web/docs/batches/同名");
+  assert.deepEqual(q.health.affectedPaths?.paths,["repos/web/app.txt"]);
+  assert.deepEqual(q.issues.map(v=>[v.execution,v.ready]),[["server-exec",true],["web-exec",true]]);
+  assert(q.acceptances.some(a=>a.file===rootLegacy) && q.acceptances.some(a=>a.batch==="repos/web/loop-cards/legacy.json"));
+  assert(existsSync(flat) && !existsSync(join(f.repo,".dev-loop-coord")));
+});
+
+test("K4 A5①：体检认可非空知识索引，逐仓列出缺失评审依据",t=>{
+  const f=fixture(t), review=()=>mustFind(f.run("体检").health.checklist,c=>c.id==="review");
+  const index=(repo:string)=>join(repo,"docs/knowledge/index.md"), single=write(index(f.repo),"# 评审依据\n");
+  assert.equal(review().status,"齐备"); assert.equal(review().source.file,single);
+  const repos=["repos/server","repos/web"], [server,web]=repos.map(r=>join(f.repo,r));
+  doc(join(f.repo,".dev-loop-coord.json"),{repos}); write(index(server),"# 后端知识\n"); write(index(web),"  \n");
+  assert.equal(review().status,"缺少"); assert.match(review().message,/repos\/web/); assert.doesNotMatch(review().message,/repos\/server/);
+  const legacy=write(join(web,"REVIEW.md"),"旧版评审依据\n"); assert.equal(review().status,"齐备");
+  rmSync(legacy); write(index(web),"# 前端知识\n"); assert.equal(review().status,"齐备");
+});
+
+test("K4 A5②：知识库与 docs/knowledge 归因用规则对照证明关单",t=>{
+  const f=fixture(t), b=f.batch("补重试规则"), r=f.execution(b,"rules-fix",now-days(1)); r.pass();
+  const bugs=["知识库：[[R1]] 未覆盖重试场景","docs/knowledge：[[R1]] 未覆盖重试场景","REVIEW.md：未覆盖重试场景"]
+    .map((level,i)=>f.issue(`修复-${i}`,b.name,"编号：PA046\n防复发检查：S3 / 原单重投",level));
+  const {file,report}=recordProof(r);
+  const views=()=>f.run("查询").issues;
+  assert(views().every(v=>!v.ready && v.reasons.includes("缺此单目标检查的两版防复发证明")),"断言证明不可当作评审规则对照");
+  doc(file,{...report,before:{...report.before,result:"命中目标",expected:"命中",actual:"命中"},
+    after:{...report.after,result:"正常对照未误报",expected:"未报",actual:"未报"}});
+  const p=f.run("查询");
+  assert.deepEqual(p.issues.map(v=>[v.ready,v.reasons]),[[true,[]],[true,[]],[true,[]]]);
+  assert.deepEqual(p.changes.map(c=>c.from),bugs); assert(bugs.every(existsSync));
+});
+
 test("月报口径含分母、未知、审核出处和剪枝；当月重复开工只保存一次",t=>{
   const f=fixture(t), a=f.batch("first"), b=f.batch("second"), legacy=f.batch("legacy");
   const stop={at:at(now-days(8)),reason:"模型出错",step:"开发中",resolvedBy:"续跑"};

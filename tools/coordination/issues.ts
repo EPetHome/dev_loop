@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { historyEnv } from "../../src/infra/git.ts";
 import { array, inside, object, ref, sha, str, time, type Doc, type Ref } from "./files.ts";
 import { checked, delivered, deployments, mergeFacts, mergedVersion, statusRef, taskRef, type Batch, type Execution, type Project } from "./history.ts";
 import { field, links, plain, sections, sectionTrees } from "./markdown.ts";
@@ -30,41 +31,48 @@ export function issues(project: Project, originals?: ReadonlyMap<string,string>)
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
 const unquote = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
-export const mentions = (text: string, value: string) => !!value && new RegExp(`(?:^|[\\s\\x60<\\[(/（〔【、，；,：:])${escape(value)}(?=$|[\\s\\x60>./)\\]）〕】、，；,。·：:])`).test(text);
-const batchMatches = (issue: Issue, batch: Batch, text: string) => mentions(text,batch.name) || links(text).some(name => {
-  const target = resolve(dirname(issue.file), unquote(name.split("#")[0]));
-  return [batch.card, batch.dir, batch.results, batch.acceptance].includes(target) && (target !== batch.dir || basename(batch.card) === "开发卡.json");
-});
+export const mentions = (text: string, value: string, key = false) => !!value && new RegExp(
+  `(?:^|[\\s\\x60<\\[(${key ? "" : "/"}（〔【、，；,：:])${escape(value)}(?=$|[\\s\\x60>./)\\]）〕】、，；,。·：:])`).test(text);
+function matchedBatches(project: Project, issue: Issue, text: string, batches = project.batches) {
+  const targets = links(text).map(name=>resolve(dirname(issue.file),unquote(name.split("#")[0])));
+  const linked = batches.filter(b=>targets.some(path=>[b.card,b.results,b.acceptance].includes(path) || path === b.dir && basename(b.card) === "开发卡.json"));
+  if (project.multiRepo) { // 同名批次先认明确链接 / 项目相对路径，不猜仓库。
+    if (linked.length) return linked;
+    const keyed = batches.filter(b=>mentions(text,b.key,true));
+    if (keyed.length) return keyed;
+  }
+  return batches.filter(b=>mentions(text,b.name) || linked.includes(b));
+}
 function fixRun(project: Project, issue: Issue) {
   // 旧格式可同时提到原修复批、后续补回归批；以明确的「修复」项为准，否则不猜。
   const described = issue.related.split(/[；;，,]/), fixing = described.filter(part => /(?:修复|修这张)(?:[。.]|\s)*$/.test(part));
   const link = fixing.length ? fixing.join("；") : issue.related;
   const byId = project.runs.filter(r=>r.batch && mentions(link,r.id));
   if (byId.length) return byId.length === 1 ? byId[0] : undefined;
-  const batches = project.batches.filter(b => batchMatches(issue,b,link));
+  const batches = matchedBatches(project,issue,link);
   return batches.length === 1 ? batches[0].runs.at(-1) : undefined;
 }
 // 连字符或斜杠内的片段不是独立提交号；不能把执行编号里的日期或随机尾段当 SHA。
 const shaToken = /(?<![\w/-])[0-9a-f]{7,64}(?![\w/-])/g;
 const noIntroduction = /^(定位不到|非\s*dev-loop)(?:$|[（(，、：:\s])/;
-function readGit(project: Project, args: string[]) {
-  return spawnSync("git",["--no-replace-objects",...args],{cwd:project.root,timeout:3000,encoding:"utf8",
-    env:{...process.env,GIT_DIR:undefined,GIT_WORK_TREE:undefined,GIT_COMMON_DIR:undefined,GIT_CEILING_DIRECTORIES:dirname(project.root),GIT_NO_LAZY_FETCH:"1",GIT_ALLOW_PROTOCOL:""}});
+function readGit(repo: string, args: string[]) {
+  return spawnSync("git",["--no-replace-objects",...args],{cwd:repo,timeout:3000,encoding:"utf8",
+    env:{...process.env,...historyEnv(),GIT_CEILING_DIRECTORIES:dirname(repo)}});
 }
-function isAncestor(project: Project, from: string, to: string) {
-  return from === to || readGit(project,["merge-base","--is-ancestor",from,to,"--"]).status === 0;
+function isAncestor(repo: string, from: string, to: string) {
+  return from === to || readGit(repo,["merge-base","--is-ancestor",from,to,"--"]).status === 0;
 }
 const devRef = "refs/heads/dev";
-export function readDevTip(project: Project) {
-  const result = readGit(project,["rev-parse","--verify",devRef + "^{commit}"]), commit = result.stdout?.trim();
+function readDevTip(repo: string) {
+  const result = readGit(repo,["rev-parse","--verify",devRef + "^{commit}"]), commit = result.stdout?.trim();
   if (result.status === 0 && sha(commit)) return commit;
 }
-function entryIntoDev(project: Project, run: Execution, final: string, devTip?: string) {
+function entryIntoDev(run: Execution, final: string, devTip?: string) {
   const recorded = mergeFacts(run,final).merges.at(-1);
   if (recorded) return {kind:"合入流水", commit:mergedVersion(recorded) ?? null, source:recorded.source};
-  if (devTip && isAncestor(project,final,devTip)) return {kind:"dev 历史", commit:devTip, source:ref(project.root,undefined,devRef)};
+  if (devTip && isAncestor(run.repo,final,devTip)) return {kind:"dev 历史", commit:devTip, source:ref(run.repo,undefined,devRef)};
 }
-function introductionFor(project: Project, run: Execution, prefix: string, devTip?: string) {
+function introductionFor(run: Execution, prefix: string, devTips: Map<string,string|undefined>) {
   const final = delivered(run);
   if (!run.ledgerOK || !sha(final)) return;
   const review = run.checks.findLast(c=>c.step === "评审" && c.commit === final);
@@ -72,19 +80,20 @@ function introductionFor(project: Project, run: Execution, prefix: string, devTi
   const test = run.checks.findLast(c=>c.step === "复测" && c.commit === final && c.value.promptHash === review.value.promptHash && c.value.acceptanceHash === review.value.acceptanceHash);
   if (test?.result !== "通过") return;
   const seen = run.checks.filter(c=>["开发","复测","评审"].includes(c.step) && sha(c.commit) && c.commit.startsWith(prefix));
-  if (new Set(seen.map(c=>c.commit)).size !== 1 || !isAncestor(project,seen[0].commit,final)) return;
-  // 有复测、评审通过的任务分支尚不等于交付进入 dev；接力通过 dev 的祖先关系核对。
-  const entry = entryIntoDev(project,run,final,devTip);
+  if (new Set(seen.map(c=>c.commit)).size !== 1 || !isAncestor(run.repo,seen[0].commit,final)) return;
+  // 有复测、评审通过的任务分支尚不等于交付进入 dev；接力通过所属仓库的 dev 祖先关系核对。
+  if (!devTips.has(run.repo)) devTips.set(run.repo,readDevTip(run.repo));
+  const entry = entryIntoDev(run,final,devTips.get(run.repo));
   if (!entry) return;
   return {run, introducedCommit:seen[0].commit, deliveryCommit:final, entry, sources:[seen[0].source,test.source,review.source,statusRef(run,"loop.delivery"),entry.source]};
 }
-export function introducedRun(project: Project, issue: Issue, devTip?: string) {
+export function introducedRun(project: Project, issue: Issue, devTips: Map<string,string|undefined>) {
   if (noIntroduction.test(issue.introduced)) return;
   const byId = project.runs.filter(r=>mentions(issue.introduced,r.id));
   const [prefix,...extra] = new Set(issue.introduced.match(shaToken));
   if (!prefix || extra.length || byId.length > 1) return;
-  const runs = byId.length ? byId : project.runs.filter(r=>r.batch && batchMatches(issue,r.batch,issue.introduced));
-  const matches = runs.flatMap(run=>{ const found = introductionFor(project,run,prefix,devTip); return found ? [found] : []; });
+  const runs = byId.length ? byId : matchedBatches(project,issue,issue.introduced).flatMap(b=>b.runs);
+  const matches = runs.flatMap(run=>{ const found = introductionFor(run,prefix,devTips); return found ? [found] : []; });
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -271,6 +280,7 @@ function legacyProof(report: Doc, target: string, versions: Set<string>, logOK: 
     if (before) return {before: str(before["版本"]), after: str(after["版本"]), logs:[str(before["日志"]),str(after["日志"])]};
   }
 }
+const reviewAttribution = /^(?:REVIEW\.md\b|知识库|docs\/knowledge\b)/;
 function proofFor(project: Project, issue: Issue, run: Execution, current: ReturnType<typeof checked>) {
   const declared = array(run.task.proofs).map(object).filter(row => issue.ids.includes(str(row.issue)));
   const targets = new Set([plain(field(issue.header,"防复发检查")), ...declared.map(targetName)].filter(Boolean));
@@ -299,7 +309,7 @@ function proofFor(project: Project, issue: Issue, run: Execution, current: Retur
       return !!log && inside(root,log) && !!read.text(log)?.trim();
     };
     const before = object(report.before), after = object(report.after);
-    const isReview = /^REVIEW\.md\b/.test(issue.attribution);
+    const isReview = reviewAttribution.test(issue.attribution);
     if (issue.ids.includes(str(report.issue)) && targetName(report) === target && report.result === "已证明" &&
         report.executionId === run.id && sha(expectedOld) && before.commit === expectedOld && sha(after.commit) && after.commit === current.commit && before.commit !== after.commit &&
         /^[0-9a-f]{64}$/.test(str(report.materialsHash)) && observation(before) && observation(after) &&
@@ -313,7 +323,7 @@ function proofFor(project: Project, issue: Issue, run: Execution, current: Retur
     if (legacy) return {...legacy, target, source:ref(file), logs:legacy.logs.map(p=>resolve(dirname(file),p)), auth:str(report.authorization)};
   }
 }
-const qualifiedAttribution = /^(测试用例|功能地图(?:（E2E）)?|REVIEW\.md|拦不住)\s*([，、：:；;—·(（\s]+)(.+)$/;
+const qualifiedAttribution = /^(测试用例|功能地图(?:（E2E）)?|REVIEW\.md|知识库|docs\/knowledge|拦不住)\s*([，、：:；;—·(（\s]+)(.+)$/;
 export function issueViews(project: Project, list: Issue[], originals?: ReadonlyMap<string,string>) {
   const bindings = list.map(issue=>({issue,run:fixRun(project,issue)}));
   const batchIssues = new Map<Batch, Set<string>>();
@@ -373,12 +383,12 @@ export function issueViews(project: Project, list: Issue[], originals?: Readonly
   });
 }
 
-export function issueFeedback(issues: Issue[], batch: Batch) {
+export function issueFeedback(project: Project, issues: Issue[], batch: Batch) {
   return issues.flatMap(issue => {
     const environment = sections(issue.text).find(b=>b.title === "环境与证据");
     for (const [text,line] of [[issue.header,1],[environment?.body || "",environment?.bodyLine || 1]] as const) {
       for (const [i, raw] of text.split(/\r?\n/).entries()) if (/^(?:\s*[-*]\s*)?(?:发现批次|反馈批次|验收批次|验收反馈)\s*[:：]/.test(raw) &&
-        batchMatches(issue,batch,raw)) return [ref(issue.file,line+i)];
+        matchedBatches(project,issue,raw,project.multiRepo ? project.batches : [batch]).includes(batch)) return [ref(issue.file,line+i)];
     }
     return [];
   });

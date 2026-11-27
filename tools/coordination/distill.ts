@@ -1,16 +1,17 @@
 import { execFileSync } from "node:child_process";
 import { accessSync, constants } from "node:fs";
-import { basename, dirname, join, posix, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type { KnowledgeConfig } from "../../src/infra/config.ts";
 import { iso } from "../../src/infra/files.ts";
+import { projectKnowledge } from "../../src/core/knowledge.ts";
 import { piReviewer } from "../../src/core/review-call.ts";
 import { activeRule, isCardPath, parseKnowledgeCard, retiredRule, trialRule } from "../../src/core/knowledge-format.ts";
-import { bytes, entry, hash, inside, json, object, Reader, str, time, type Doc, type Ref } from "./files.ts";
+import { bytes, canonical, entry, hash, inside, json, object, Reader, str, time, type Doc, type Ref } from "./files.ts";
 import { gapsPath, knowledgeSignals, readGaps, renderGaps, type Gap, type KnowledgeSignals } from "./gaps.ts";
-import { knowledgeGate } from "./knowledge-gate.ts";
+import { knowledgeGate, type GateCard } from "./knowledge-gate.ts";
 import { applyPlan, archiveApproval, finishedPlan, gapsLock, locked, markDistilled, pendingPlans, planId, previewAttempt, remainingChanges, requireArchivedApproval, savedPlan, statePath, type Change, type Plan } from "./write-plan.ts";
 
-export type DistillInput = {root:string;tasks:string;issues:string;cross:string[];cfg:KnowledgeConfig};
+export type DistillInput = {root:string;repos:readonly string[];tasks:string;issues:string;cross:string[];cfg:KnowledgeConfig};
 type Suggestion = {path:string;from?:string;content:string;summary:string;gaps:string[]};
 type Proposal = {at:string;basis:string;changes:Suggestion[]};
 
@@ -27,21 +28,35 @@ function externalClue(g:Gap, project:string) {
 }
 
 function evidenceFor(o:DistillInput, s:KnowledgeSignals, source:Ref) {
-  const file=resolve(o.root,source.file), dir=join(o.tasks,relative(o.tasks,file).split("/")[0]);
-  const ownExecution = dir!==o.tasks && s.books.some(b=>join(o.tasks,b.id)===dir) && inside(dir,file);
-  const boundary = inside(o.root,file) && !inside(statePath(o.root),file) ? o.root : ownExecution ? dir : undefined;
+  const boundaryOf=(file:string)=>{
+    if (inside(statePath(o.root),file)) return;
+    // 即使把执行根放进伞项目，也不把别的项目执行原件当作项目文件读取。
+    if (inside(o.root,file) && !(inside(o.root,o.tasks) && inside(o.tasks,file))) return o.root;
+    const owner=s.books.find(b=>inside(join(o.tasks,b.id),file));
+    return owner && join(o.tasks,owner.id);
+  };
+  const path=resolve(o.root,source.file), boundary=boundaryOf(path);
   if (!boundary) return;
-  const raw=new Reader(boundary).text(file);
+  const read=new Reader(boundary), file=read.get(path,()=>entry(boundary,path)?.isFile() ? canonical(path) : undefined);
+  if (!file || boundaryOf(file)!==boundary) return;
+  const raw=read.text(file);
   if (raw === undefined) return;
   return (source.line ? raw.split(/\r?\n/).slice(source.line-1,source.line+2).join("\n") : raw).slice(0,12_000);
 }
 function context(o:DistillInput, s:KnowledgeSignals) {
-  const read=new Reader(o.root), index=join(o.root,"docs/knowledge/index.md");
+  const read=new Reader(o.root), multi=o.repos[0]!==o.root;
+  const cardsFor=(cards:GateCard[])=>cards.map(({file,text})=>({file,text}));
+  const material=(repo:string)=>({index:read.text(join(repo,projectKnowledge,"index.md")),profiles:read.text(join(repo,projectKnowledge,"profiles.json"))});
+  const repos=multi ? o.repos.map(repo=>{
+    const {index,profiles}=material(repo);
+    return {repo:relative(o.root,repo),index:index ?? null,profiles:profiles ?? null,cards:cardsFor(s.gate.cards.filter(c=>c.repo===repo))};
+  }) : undefined;
   return {
     project:o.root,observeOnly:s.observeOnly,limits:o.cfg,
     pending:s.queued.map(({id,kind,text,source})=>({id,kind,text,source,evidence:evidenceFor(o,s,source)})),
-    knowledge:{index:read.text(index),profiles:read.text(join(o.root,"docs/knowledge/profiles.json")),cards:s.gate.cards.map(c=>({file:c.file,text:c.text}))},
-    stats:s.stats,
+    ...(repos ? {repos,knowledge:{cards:cardsFor(s.gate.cards.filter(c=>c.repo===null))}} : {knowledge:{...material(o.root),cards:cardsFor(s.gate.cards)}}),
+    // 单仓模型材料保留旧协议；新增探针通过 pending 进入材料。
+    stats:multi ? s.stats : s.stats.map(({ineffectiveBatches:_batches,suspectedIneffective:_suspected,...stat})=>stat),
     crossProject:o.cross.flatMap(root=>[...readGaps(root).data.values()].filter(v=>v.gap.status==="待处理").map(v=>externalClue(v.gap,root)))
   };
 }
@@ -61,19 +76,26 @@ function queryModel(o:DistillInput, input:ReturnType<typeof context>) {
   const args=distillCmd ? [] : ["--offline","-p","--no-session","--no-tools","--no-extensions","--no-mcp","--no-skills","--no-context-files",
     "--no-prompt-templates","--no-themes","--model",distillModel,"--thinking",distillThinking];
   let stdout:string;
-  try {stdout=execFileSync(cmd,args,{input:help+"\n\n"+json(input),encoding:"utf8",cwd:o.root,timeout:180_000,maxBuffer:2*1024*1024,stdio:["pipe","pipe","pipe"]});}
+  const instructions="repos" in input ? help.replaceAll("docs/knowledge/","<子仓相对路径>/docs/knowledge/") +
+    "\n多仓变更的 path 必须以 repos[].repo 中的一个子仓相对路径开头；from 也必须带相同的子仓前缀，不可跨仓提升。" : help;
+  try {stdout=execFileSync(cmd,args,{input:instructions+"\n\n"+json(input),encoding:"utf8",cwd:o.root,timeout:180_000,maxBuffer:2*1024*1024,stdio:["pipe","pipe","pipe"]});}
   catch (e) {const r=e as {code?:unknown;status?:unknown}; throw new Error(`提炼模型调用失败（${r.code ?? r.status ?? "未完成"}），未写文件`);}
   const reply=stdout.trim().replace(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/,"$1");
   try {return object(JSON.parse(reply)).changes;}
   catch {throw new Error("提炼模型未返回约定的 JSON 对象，未写文件");}
 }
 
-function target(root:string,path:string) {
-  const prefix="docs/knowledge/";
-  if (!path.startsWith(prefix) || posix.normalize(path)!==path || /[\\\0\r\n]/.test(path) || path.split("/").includes(".git") ||
-      path!==prefix+"index.md" && !isCardPath(path.slice(prefix.length))) throw new Error("提炼只允许修改项目知识 index.md、rules/ 或 practice/ 下的 Markdown");
-  return join(root,path);
+function target(o:DistillInput,path:string) {
+  const prefix=projectKnowledge+"/", file=resolve(o.root,path), repo=o.repos.find(r=>inside(r,file)), local=repo ? relative(repo,file) : "";
+  if (!repo || relative(o.root,file)!==path || /[\\\0\r\n]/.test(path) || path.split("/").some(p=>p.toLowerCase()===".git") ||
+      !local.startsWith(prefix) || local!==prefix+"index.md" && !isCardPath(local.slice(prefix.length)))
+    throw new Error("提炼只允许修改已登记仓库的项目知识 index.md、rules/ 或 practice/ 下的 Markdown："+path);
+  entry(o.root,file);
+  return {file,repo,path:local.slice(prefix.length)};
 }
+const sameRepo = (a:ReturnType<typeof target>, b:ReturnType<typeof target>) => {
+  if (a.repo!==b.repo) throw new Error("不允许跨仓提升知识："+a.file+" → "+b.file);
+};
 function suggestions(value:unknown): Suggestion[] {
   if (!Array.isArray(value) || value.length>64) throw new Error("提炼须返回 changes 数组（最多 64 项）");
   return value.map(v=>{
@@ -88,7 +110,9 @@ function suggestions(value:unknown): Suggestion[] {
 function buildPlan(o:DistillInput, s:KnowledgeSignals, p:Proposal) {
   const queue=new Map(s.queued.map(g=>[g.id,g])), handled=new Set<string>(), touched=new Set<string>(), changes:Change[]=[];
   for (const item of p.changes) {
-    const to=target(o.root,item.path), sourcePath=item.from ? target(o.root,item.from) : to;
+    const dest=target(o,item.path), source=item.from!==undefined ? target(o,item.from) : dest;
+    sameRepo(source,dest);
+    const to=dest.file, sourcePath=source.file;
     for (const path of new Set([to,sourcePath])) {
       if (touched.has(path)) throw new Error("提炼变更路径冲突："+path);
       touched.add(path);
@@ -96,16 +120,17 @@ function buildPlan(o:DistillInput, s:KnowledgeSignals, p:Proposal) {
     const original=bytes(o.root,sourcePath), relocation=sourcePath!==to;
     if (relocation && (!original || entry(o.root,to))) throw new Error("提升知识的源缺失或目标已存在："+to);
     if (original?.toString("utf8")===item.content && !relocation) continue;
-    if (item.path === "docs/knowledge/index.md") {
+    const {path}=dest;
+    if (path === "index.md") {
       if (relocation) throw new Error("不能移动 L0 索引");
     } else {
-      const next=parseKnowledgeCard(item.content,item.path);
+      const next=parseKnowledgeCard(item.content,path);
       const prev=original && parseKnowledgeCard(original.toString("utf8"),sourcePath);
       if (prev && prev.id!==next.id) throw new Error("提炼不得用新 ID 替换已有卡片");
-      if (!prev && (next.status!==trialRule || !item.path.startsWith("docs/knowledge/practice/"))) throw new Error("新知识须先进入 practice/ 待验证");
-      if (next.status===activeRule && !item.path.startsWith("docs/knowledge/rules/") || next.status===trialRule && !item.path.startsWith("docs/knowledge/practice/"))
+      if (!prev && (next.status!==trialRule || !path.startsWith("practice/"))) throw new Error("新知识须先进入 practice/ 待验证");
+      if (next.status===activeRule && !path.startsWith("rules/") || next.status===trialRule && !path.startsWith("practice/"))
         throw new Error("生效知识和待验证经验须分别放在 rules/ 与 practice/");
-      if (relocation && !(prev?.status===trialRule && next.status===activeRule && item.from?.startsWith("docs/knowledge/practice/"))) throw new Error("只允许同 ID 待验证经验提升到 rules/");
+      if (relocation && !(prev?.status===trialRule && next.status===activeRule && source.path.startsWith("practice/"))) throw new Error("只允许同 ID 待验证经验提升到 rules/");
       if (s.observeOnly && prev && (prev.status!==retiredRule && next.status===retiredRule || prev.status===activeRule && next.status!==activeRule))
         throw new Error("首月仅观测，不产出规则淘汰或降级提案");
     }
@@ -126,12 +151,18 @@ function guard(o:DistillInput, plan:Plan) {
   const overlay=new Map<string,string|undefined>();
   for (const c of plan.changes) {
     if (c.kind==="线索结算" && c.to===gapsPath(o.root) && (!c.from || c.from===c.to)) continue;
-    if (c.kind!=="知识变更" || target(o.root,relative(o.root,c.to))!==c.to) throw new Error("计划目标不是登记的知识路径");
-    if (c.from && target(o.root,relative(o.root,c.from))!==c.from) throw new Error("计划源不是登记的知识路径");
-    if (c.from && c.from!==c.to) overlay.set(c.from,undefined);
+    if (c.kind!=="知识变更") throw new Error("计划目标不是登记的知识路径");
+    const to=target(o,relative(o.root,c.to));
+    if (to.file!==c.to) throw new Error("计划目标不是登记的知识路径");
+    if (c.from && c.from!==c.to) {
+      const from=target(o,relative(o.root,c.from));
+      if (from.file!==c.from) throw new Error("计划源不是登记的知识路径");
+      sameRepo(from,to);
+      overlay.set(c.from,undefined);
+    }
     overlay.set(c.to,c.content);
   }
-  return knowledgeGate(o.root,o.cfg,overlay).report;
+  return knowledgeGate(o.repos,o.cfg,overlay).report;
 }
 const describe = (plan:Plan) => plan.changes.map(({kind,from,to,before,content,summary,sources})=>({kind,from,to,before,after:hash(content),summary,sources}));
 
@@ -155,7 +186,7 @@ function approval(o:DistillInput, id:string, decision:string, now:number) {
 export function distill(o:DistillInput, now:number, apply?:string, decision="") {
   const protocol="coordinate-distill/1", command="提炼", project=o.root;
   if (!apply) {
-    const s=knowledgeSignals(o.root,o.tasks,o.issues,o.cfg,now), input=context(o,s);
+    const s=knowledgeSignals(o.root,o.repos,o.tasks,o.issues,o.cfg,now), input=context(o,s);
     const p={at:iso(now),basis:basisOf(input,s),changes:s.queued.length ? suggestions(queryModel(o,input)) : []};
     const plan=buildPlan(o,s,p), id=planId(plan), gate=guard(o,plan);
     return {protocol,command,project,mode:"preview",planId:id,proposalId:id,proposal:p,changes:describe(plan),gate,observeOnly:s.observeOnly,
@@ -179,7 +210,7 @@ export function distill(o:DistillInput, now:number, apply?:string, decision="") 
     let plan:Plan;
     if (saved) plan=saved; // 已批准并登记的计划：write-plan 核对每个待恢复路径、暂存稿与原件。
     else {
-      const {raw,drafted,p}=approval(o,apply,decision,now), s=knowledgeSignals(o.root,o.tasks,o.issues,o.cfg,drafted);
+      const {raw,drafted,p}=approval(o,apply,decision,now), s=knowledgeSignals(o.root,o.repos,o.tasks,o.issues,o.cfg,drafted);
       if (basisOf(context(o,s),s)!==p.basis) throw new Error("预览依据已变化，请重新预览；未写入知识");
       plan=buildPlan(o,s,p);
       if (planId(plan)!==apply || !plan.changes.length) throw new Error("决定文件与预览 planId 不符或没有变更");

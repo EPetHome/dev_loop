@@ -4,28 +4,34 @@ import { activeRule, belongsTo, byId, ruleIdPattern, type KnowledgeCard } from "
 import { acceptedObjections, parseRuleReceipt } from "../../src/core/review-parse.ts";
 import { array, canonical, firstCommittedLine, object, Reader, ref, str, strings, time, type Doc, type Notice, type Ref } from "./files.ts";
 import { mentions } from "./issues.ts";
+import type { GateCard } from "./knowledge-gate.ts";
 import { field, sections } from "./markdown.ts";
 
 type Fact = {value:Doc;source:Ref};
 type Review = {round:number;row:Fact;source:Ref;result:string;raw:string;hashes:Doc;accepted:Set<number>;receipt:ReturnType<typeof parseRuleReceipt>};
-export type Book = {id:string;batch:string;at:string;types:string[];rows:Fact[];reviews:Review[];complete:boolean;knowledgeAware:boolean};
+export type Book = {id:string;repo:string;batch:string;at:string;types:string[];rows:Fact[];reviews:Review[];complete:boolean;knowledgeAware:boolean};
 export type RuleEvent = {event:"injected"|"cited"|"overturned"|"penetrated";ruleId:string;ruleHash:string|null;
-  project:string;executionId:string|null;source:Ref;at?:string;round?:number;item?:number;channel?:string;triggerPath?:string};
+  project:string;repo:string|null;executionId:string|null;source:Ref;at?:string;round?:number;item?:number;channel?:string;triggerPath?:string};
 export type Bug = {file:string;at:string;text:string;incident:string};
 const resultOf = (row:Doc) => str(object(row.check).result ?? row.result);
 const reviewName = /^review-(?!input-|reformat-).+-r(\d+)(?:-a\d+)?\.md$/;
 const version = (v:unknown) => typeof v==="string" && /^[a-f0-9]{64}$/.test(v) ? v : null;
 
-export function readBooks(repo: string, tasks: string, warnings: Notice[]) {
+export function readBooks(repos: readonly string[], tasks: string, warnings: Notice[]) {
   const catalogue = new Reader(tasks,warnings), books: Book[] = [];
   for (const e of catalogue.list(tasks)) {
     if (!e.isDirectory() || e.name.startsWith(".")) continue;
     const dir=join(tasks,e.name), file=join(dir,"ledger.jsonl"), read=new Reader(dir,warnings);
-    const decode=(s:string)=>object(JSON.parse(s));
+    const decode=(s:string)=>{
+      try { return object(JSON.parse(s)); }
+      catch (e) { read.warn(file,String(e)); }
+    };
     const header=read.get(file,()=>firstCommittedLine(dir,file));
     if (!header) continue;
-    const open=read.get(file,()=>decode(header)), task=object(open?.task), owner=str(task.repo);
-    if (open?.type!=="开工" || !isAbsolute(owner) || !read.get(file,()=>canonical(owner)===repo)) continue;
+    const open=decode(header), task=object(open?.task), owner=str(task.repo);
+    if (open?.type!=="开工" || !isAbsolute(owner)) continue;
+    const repo=read.get(file,()=>canonical(owner));
+    if (!repo || !repos.includes(repo)) continue;
     const lines=read.text(file)?.split("\n");
     if (!lines || lines[0]!==header) continue;
     lines.pop(); // 与核心一样，只接受 LF 已提交的行。
@@ -33,7 +39,7 @@ export function readBooks(repo: string, tasks: string, warnings: Notice[]) {
     let complete=true, last=0;
     const rows=lines.flatMap((line,i):Fact[]=>{
       if (!line || line.endsWith("\0")) return [];
-      const value=read.get(file,()=>decode(line)), n=Number(value?.n);
+      const value=decode(line), n=Number(value?.n);
       if (!value || !Number.isSafeInteger(n) || n<=last) {complete=false;read.warn(file,"账本行不可采用",i+1);return [];}
       if (n!==last+1) complete=false;
       last=n;
@@ -57,7 +63,7 @@ export function readBooks(repo: string, tasks: string, warnings: Notice[]) {
       const accepted = Array.isArray(persisted.acceptedObjections) ? new Set(persisted.acceptedObjections.filter(Number.isSafeInteger) as number[]) : acceptedObjections(raw);
       reviews.set(round,{round,row,source:path && original!==undefined ? ref(path) : row.source,result,raw,hashes,receipt,accepted});
     }
-    books.push({id:e.name,batch:strings(open.batch)[0] || e.name,at:str(open.at) || str(task.createdAt),
+    books.push({id:e.name,repo,batch:strings(open.batch)[0] || e.name,at:str(open.at) || str(task.createdAt),
       types:[str(task.profile),...strings(object(task.profileDefinition).knowledge)].filter(Boolean),rows,reviews:[...reviews.values()].sort((a,b)=>a.round-b.round),
       complete:complete && rows.some(r=>r.value.type==="完成"),knowledgeAware:typeof task.commonKnowledgeHash==="string"});
   }
@@ -77,7 +83,7 @@ export function ruleEvents(project: string, books: Book[], bugs: Bug[], knownRul
   const events:RuleEvent[] = [];
   const ids = new Set(knownRules.map(c=>c.id));
   for (const book of books) {
-    const common={project,executionId:book.id};
+    const common={project,repo:book.repo,executionId:book.id};
     const pushes=book.rows.flatMap(({value:r,source}):RuleEvent[]=>{
       const v=object(r.value), ruleId=str(v.ruleId), channel=str(r.channel);
       if (r.type!=="规则推送" || !ruleId || !["dev-hook","review-auto"].includes(channel)) return [];
@@ -106,35 +112,59 @@ export function ruleEvents(project: string, books: Book[], bugs: Bug[], knownRul
     ].filter(Boolean))].join("\n");
     const explicit=[...attribution.matchAll(/\[\[([^\[\]]+)\]\]/g)].map(m=>m[1]).filter(id=>ruleIdPattern.test(id));
     for (const ruleId of new Set([...explicit,...[...ids].filter(id=>mentions(attribution,id))])) {
-      const introduced=field(header,"引入批次"), owners=books.filter(b=>mentions(introduced,b.id));
-      events.push({project,executionId:owners.length===1 ? owners[0].id : null,ruleId,ruleHash:null,event:"penetrated",source:ref(bug.file),at:bug.at});
+      const introduced=field(header,"引入批次"), owners=books.filter(b=>mentions(introduced,b.id)), owner=owners.length===1 ? owners[0] : undefined;
+      events.push({project,repo:owner?.repo ?? null,executionId:owner?.id ?? null,ruleId,ruleHash:null,event:"penetrated",source:ref(bug.file),at:bug.at});
     }
   }
   return events;
 }
 
-export function ruleStats(cards: (KnowledgeCard & {file:string})[], books: Book[], events: RuleEvent[], cfg: KnowledgeConfig) {
-  const batches = new Map<string,Book[]>();
-  for (const book of books) batches.set(book.batch,[...(batches.get(book.batch) || []),book]);
-  const groups = new Map<string,RuleEvent[]>();
+function ineffectiveCount(events: RuleEvent[], books: ReadonlyMap<string,Book>) {
+  const firstPush = new Map<string,number>(), matched = new Set<string>();
+  for (const {event,channel,executionId,source} of events) if (event==="injected" && channel==="dev-hook" && executionId && source.line!==undefined)
+    firstPush.set(executionId,Math.min(firstPush.get(executionId) ?? Infinity,source.line));
+  // 评审引用的 source 可能在 Markdown 中；前后顺序以同一账本的行号为准。
+  for (const e of events) if (e.event==="cited" && e.executionId) {
+    const book=books.get(e.executionId), line=book?.reviews.find(r=>r.round===e.round)?.row.source.line;
+    if (book && line!==undefined && (firstPush.get(book.id) ?? Infinity)<line) matched.add(book.batch);
+  }
+  return matched.size;
+}
+export function ruleStats(cards: GateCard[], books: Book[], events: RuleEvent[], cfg: KnowledgeConfig, multiRepo: boolean) {
+  const byExecution = new Map(books.map(book=>[book.id,book])), batchesByRepo = new Map<string|null,Map<string,Book[]>>();
+  for (const book of books) for (const repo of [null,book.repo]) {
+    const batches = batchesByRepo.get(repo) || new Map<string,Book[]>();
+    batches.set(book.batch,[...(batches.get(book.batch) || []),book]);
+    batchesByRepo.set(repo,batches);
+  }
+  const groups = new Map<string,RuleEvent[]>(), rules = new Map<string,GateCard[]>();
   for (const event of events) groups.set(event.ruleId,[...(groups.get(event.ruleId) || []),event]);
-  const rules = new Map(cards.map(card=>[card.id,card]));
-  return [...new Set([...rules.keys(),...groups.keys()])].sort(byId).map(ruleId=>{
-    const card=rules.get(ruleId), seen=groups.get(ruleId) || [], count=(event:RuleEvent["event"])=>seen.filter(v=>v.event===event).length;
+  for (const card of cards) rules.set(card.id,[...(rules.get(card.id) || []),card]);
+  const stat = (ruleId: string, card: GateCard | undefined, unique: boolean) => {
+    const repo = card?.repo ?? null;
+    // 归属不明的漏网单只有 ID 唯一时才计入项目卡；执行事件绝不跨仓。
+    const seen=(groups.get(ruleId) || []).filter(e=>!repo || e.repo===repo || e.repo===null && unique);
+    const count=(event:RuleEvent["event"])=>seen.filter(v=>v.event===event).length;
     const injected=count("injected"), cited=count("cited"), overturned=count("overturned"), penetrated=count("penetrated");
     const overturnedRatio=cited ? overturned/cited : null;
     let consecutiveZeroHitBatches = 0;
     const hit = new Set(seen.filter(e=>e.event==="injected" || e.event==="cited").map(e=>e.executionId));
-    if (card?.status===activeRule) for (const batch of [...batches.values()].reverse()) {
+    if (card?.status===activeRule) for (const batch of [...(batchesByRepo.get(repo)?.values() ?? [])].reverse()) {
       const comparable=batch.filter(b=>belongsTo(card,b.types));
       if (!comparable.length) continue;
       // 没有适用快照或未完成的批不算零，也不跨过去拼「连续」。
       if (comparable.some(b=>!b.complete || b.reviews.at(-1)?.hashes[ruleId]!==card.hash || b.reviews.some(r=>r.receipt.anomalies.length) || hit.has(b.id))) break;
       consecutiveZeroHitBatches++;
     }
-    return {ruleId,ruleHash:card?.hash ?? null,source:card?.file ? ref(card.file) : seen[0]?.source,
-      injected,cited,overturned,penetrated,overturnedRatio,consecutiveZeroHitBatches,
+    const ineffectiveBatches = card?.status===activeRule ? ineffectiveCount(seen,byExecution) : 0;
+    return {ruleId,ruleHash:card?.hash ?? null,source:card ? ref(card.file) : seen[0]?.source,...(multiRepo && {repo}),
+      injected,cited,overturned,penetrated,overturnedRatio,consecutiveZeroHitBatches,ineffectiveBatches,
+      suspectedIneffective:ineffectiveBatches>=cfg.overturnedThreshold,
       suspectedFalsePositive:overturned>=cfg.overturnedThreshold || overturnedRatio!==null && overturnedRatio>cfg.overturnedRatio,
       zeroHit:consecutiveZeroHitBatches>=cfg.zombieZeroHitBatches};
+  };
+  return [...new Set([...rules.keys(),...groups.keys()])].sort(byId).flatMap(ruleId=>{
+    const known=rules.get(ruleId);
+    return known ? known.map(card=>stat(ruleId,card,known.length===1)) : [stat(ruleId,undefined,false)];
   });
 }

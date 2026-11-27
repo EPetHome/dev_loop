@@ -3,7 +3,7 @@ import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import { acceptances } from "./coordination/acceptance.ts";
-import { canonical, day, entry, hash, json, Reader, ref, repoPath, str, time, type Ref } from "./coordination/files.ts";
+import { canonical, day, entry, hash, inside, json, projectRepos, Reader, ref, repoPath, str, time, type Ref } from "./coordination/files.ts";
 import { health } from "./coordination/health.ts";
 import { Project } from "./coordination/history.ts";
 import { archiveText, issues, issueViews } from "./coordination/issues.ts";
@@ -38,14 +38,14 @@ function options(argv: string[]) {
   if (values.help || !argv.length || positionals[0] === "帮助") return;
   const [command] = positionals;
   if (positionals.length !== 1 || !commands.includes(command) || !values.project) throw new Error("须指定命令和 --project；用 --help 查看用法");
-  const root = realpathSync(values.project), tasks = canonical(values["tasks-root"] || process.env.LOOP_TASKS_ROOT || join(homedir(),".dev-loop/tasks"));
+  const root = realpathSync.native(values.project), tasks = canonical(values["tasks-root"] || process.env.LOOP_TASKS_ROOT || join(homedir(),".dev-loop/tasks"));
   if (!statSync(root).isDirectory()) throw new Error("--project 须为项目目录");
   if (values.month && (command !== "月报" || !/^\d{4}-(?:0[1-9]|1[0-2])$/.test(values.month))) throw new Error("--month 仅用于月报，格式 YYYY-MM");
   if (command === "候选决定" ? !values.decision : values.decision && (command !== "提炼" || !values.apply))
     throw new Error("--decision 用于历史候选决定或提炼 --apply");
   if (values.apply && (!/^[0-9a-f]{64}$/.test(values.apply) || ["体检","门禁","收集","rule-events"].includes(command))) throw new Error("该命令不能 --apply 或 planId 不完整");
   if (values["cross-project"]?.length && command !== "提炼") throw new Error("--cross-project 仅用于提炼");
-  const cross = [...new Set((values["cross-project"] || []).map(p=>realpathSync(p)))].filter(p=>p!==root).sort();
+  const cross = [...new Set((values["cross-project"] || []).map(p=>realpathSync.native(p)))].filter(p=>p!==root).sort();
   if (cross.some(p=>!statSync(p).isDirectory())) throw new Error("--cross-project 须为项目目录");
   return {command, root, tasks, cross, card:values.card || "", changed:values.changed || [], month:values.month,
     decision:values.decision || "", readerReady:!!values["acceptance-ready"], apply:values.apply};
@@ -114,9 +114,11 @@ function preview(o: Options, now: number, recovery?: Plan) {
   const opening = o.command === "开工" ? (()=>{
     try {
       const cardDoc=card ? project.read.doc(card) : undefined;
-      const baseCommit=cardDoc && knowledgeBase(o.root,str(cardDoc.base).trim() || "dev");
-      const cfg=loadKnowledgeConfig(o.root), s=knowledgeSignals(o.root,o.tasks,project.setting("issues","issues"),cfg,now,baseCommit);
-      const profile=cardDoc && cardDoc.profile===undefined ? missingProfileWarning(o.root,baseCommit) : undefined;
+      const repo=cardDoc && project.repos.find(repo=>inside(repo,card));
+      const baseCommit=cardDoc && repo && knowledgeBase(repo,str(cardDoc.base).trim() || "dev");
+      const cfg=loadKnowledgeConfig(o.root), s=knowledgeSignals(o.root,project.repos,o.tasks,project.setting("issues","issues"),cfg,now,
+        repo && baseCommit ? {repo,commit:baseCommit} : undefined);
+      const profile=cardDoc && repo && cardDoc.profile===undefined ? missingProfileWarning(repo,baseCommit) : undefined;
       const cmd=`node tools/coordinate.ts 提炼 --project ${shellQuote(o.root)} --tasks-root ${shellQuote(o.tasks)}`;
       return {...distillStatus(o.root,s,cfg,now,cmd),knowledgeWarnings:[...s.warnings,...s.gate.report.warnings,...(profile ? [profile] : [])]};
     } catch (e) {return {distillReady:false,knowledgeWarnings:[{message:String(e)}]};}
@@ -153,15 +155,17 @@ export function coordinate(argv: string[], now = Date.now()) {
 }
 
 function coordinateKnowledge(o: Options, now:number) {
-  const project=o.root, cfg=loadKnowledgeConfig(project), command=o.command;
+  const project=o.root, command=o.command;
+  const config=new Reader(project).doc(join(project,".dev-loop-coord.json")) || {};
+  const repos=projectRepos(project,config), cfg=loadKnowledgeConfig(project);
   if (command==="门禁") {
-    const {report}=knowledgeGate(project,cfg);
+    const {report}=knowledgeGate(repos,cfg);
     return {command,project,...report};
   }
-  const local=new Reader(project), setting=str(local.doc(join(project,".dev-loop-coord.json"))?.issues), issueDir=repoPath(project,setting || "issues");
-  if (command==="收集") return {command,project,...collectGaps(project,o.tasks,issueDir,cfg,now)};
-  if (command==="提炼") return distill({...o,issues:issueDir,cfg},now,o.apply,o.decision);
-  const s=observeRules(project,o.tasks,issueDir,cfg,now);
+  const issueDir=repoPath(project,str(config.issues) || "issues");
+  if (command==="收集") return {command,project,...collectGaps(project,repos,o.tasks,issueDir,cfg,now)};
+  if (command==="提炼") return distill({...o,repos,issues:issueDir,cfg},now,o.apply,o.decision);
+  const s=observeRules(project,repos,o.tasks,issueDir,cfg,now);
   return {command,project,events:s.events,stats:s.stats,warnings:[...s.warnings,...s.gate.report.warnings]};
 }
 

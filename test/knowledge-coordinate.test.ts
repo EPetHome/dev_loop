@@ -1,7 +1,7 @@
-import test from "node:test";
+import test, {type TestContext} from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
 import { fixture, write, writeFixtureScript, deliverAndSettle, PASS, sq, ROOT, NODE } from "./helpers.ts";
@@ -29,11 +29,11 @@ const ctx=JSON.parse(buf.slice(buf.indexOf('\\n\\n')+2)); ${result}`);
   write(join(f.repo,".autoreview.json"),JSON.stringify({knowledge:{distillCmd:"distill.cjs"}}));
   return {input,calls};
 }
-const proposal=(edits:{path:string;content:string;summary?:string}[])=>
+const proposal=(edits:{path:string;from?:string;content:string;summary?:string}[])=>
   `console.log(JSON.stringify({changes:${JSON.stringify(edits)}.map(c=>({...c,summary:c.summary || '替身提炼',gaps:ctx.pending.map(g=>g.id)}))}));`;
-function recorded(f:ReturnType<typeof fixture>, id:string, when=at, knowledgeAware=true) {
+function recorded(f:ReturnType<typeof fixture>, id:string, when=at, knowledgeAware=true, batch?:string) {
   const task={repo:f.repo,executionId:id,...(knowledgeAware && {profile:"后端",commonKnowledgeHash:digest("common")})};
-  const dir=join(f.root,id), ledger=write(join(dir,"ledger.jsonl"),JSON.stringify({type:"开工",n:1,at:when,task})+"\n");
+  const dir=join(f.root,id), ledger=write(join(dir,"ledger.jsonl"),JSON.stringify({type:"开工",n:1,at:when,task,...(batch && {batch:[batch]})})+"\n");
   let n=1;
   const fact=(row:object)=>appendFileSync(ledger,JSON.stringify({n:++n,at:when,...row})+"\n");
   const review=(round:number,raw:string,result="通过",ruleHashes:Record<string,string>={})=>{
@@ -44,6 +44,161 @@ function recorded(f:ReturnType<typeof fixture>, id:string, when=at, knowledgeAwa
 }
 const must=(n:number)=>"## 结论：需返修\n## 必修\n"+Array.from({length:n},(_,i)=>`${i+1}. 位置：src/app.txt:${i+1}\n   触发：重试\n   类别：①\n`).join("");
 const recheck=(body:string)=>PASS.replace("## 上轮必修复查\n无","## 上轮必修复查\n"+body);
+
+const repoNames=["repos/server","repos/web"];
+function umbrella(t:TestContext) {
+  const f=fixture(t), repo=join(f.base,"伞项目"), config=write(join(repo,".dev-loop-coord.json"),JSON.stringify({repos:[...repoNames].reverse()}));
+  const repos=repoNames.map(name=>join(repo,name)), [server,web]=repos;
+  const git=(cwd:string,...args:string[])=>execFileSync("git",["-c","user.name=Coord Test","-c","user.email=coord@example.invalid",...args],
+    {cwd,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();
+  for (const child of repos) {
+    mkdirSync(child,{recursive:true}); git(child,"init","--template=","-b","dev");
+    write(join(child,"src/app.txt"),"初始内容\n");
+    git(child,"add","."); git(child,"commit","-m","base");
+  }
+  return {...f,repo,config,server,web,repos,childGit:git};
+}
+function multiClues(t:TestContext) {
+  const f=umbrella(t), hashOf:Record<string,string>={};
+  for (const child of f.repos) {
+    writeIndex(child,"R1"); hashOf.R1=digest(read(writeRule(child,"R1")));
+  }
+  const serverRun=recorded({...f,repo:f.server},"server-exec",new Date(now-day).toISOString());
+  serverRun.fact({type:"规则推送",channel:"dev-hook",value:{ruleId:"R1",ruleHash:hashOf.R1}});
+  serverRun.review(1,must(1)+receiptText("必修第 1 条 ← [[R1]]","后端评审缺口"),"必修",hashOf);
+  serverRun.review(2,recheck("第 1 条：接受异议")+receiptText(),"通过",hashOf); serverRun.fact({type:"完成"});
+  const webRun=recorded({...f,repo:f.web},"web-exec");
+  webRun.review(1,PASS+receiptText("无","前端评审缺口"),"通过",hashOf); webRun.fact({type:"完成"});
+  const foreign=recorded({...f,repo:join(f.repo,"repos","unlisted")},"unlisted-exec");
+  foreign.review(1,PASS+receiptText("无","非登记仓原文"),"通过",hashOf);
+  const bug=write(join(f.repo,"issues/【bug】联调漏网.md"),"# 联调漏网\n引入批次：server-exec\n本该拦住：知识库：[[R1]] 未覆盖重试场景\n");
+  return {...f,bug};
+}
+
+test("K4 A1：伞根收集两仓与问题单，同 ID 规则按仓统计",t=>{
+  const f=multiClues(t), gate=run(f,"门禁");
+  assert(gate.ok,JSON.stringify(gate.errors));
+  const view=run(f,"rule-events"), stats=view.stats.filter((s:any)=>s.ruleId==="R1");
+  assert.deepEqual(stats.map((s:any)=>[s.repo,s.injected,s.cited,s.overturned,s.penetrated,s.consecutiveZeroHitBatches,s.ineffectiveBatches]),[
+    [f.server,1,1,1,1,0,1],[f.web,0,0,0,0,1,0]
+  ]);
+  assert(view.events.every((e:any)=>e.project===f.repo && e.repo===f.server && e.executionId==="server-exec"));
+  const c=run(f,"收集");
+  assert.equal(c.file,gapsPath(f.repo));
+  assert.deepEqual(c.newGaps.filter((g:any)=>g.kind==="评审缺口").map((g:any)=>g.text),["后端评审缺口","前端评审缺口"]);
+  assert(c.newGaps.some((g:any)=>g.kind==="漏网问题" && g.source.file===f.bug));
+  const gaps=read(c.file); assert.doesNotMatch(gaps,/非登记仓原文/);
+  assert.equal(run(f,"收集").appended,0); assert.equal(read(c.file),gaps);
+  assert(f.repos.every(repo=>!existsSync(gapsPath(repo))));
+});
+
+test("K4 A1：门禁分仓核对 Profile 和锚点，开工保留 K3 的基线及漏填告警",t=>{
+  const f=umbrella(t);
+  f.childGit(f.server,"switch","-c","topic");
+  for (const child of f.repos) {
+    writeIndex(child,"R1"); writeRule(child,"R1",{globs:["src/server-only.txt"]});
+  }
+  write(join(f.server,"src/server-only.txt"),"仅后端匹配\n");
+  writeRule(f.server,"R2",{types:["队列"]}); writeProfile(f.server,{knowledge:["队列"]});
+  const old=write(join(f.server,"REVIEW.md"),"旧规则\n"), card=write(join(f.server,"card.json"),JSON.stringify({...f.raw,base:"topic"}));
+  f.childGit(f.server,"add","."); f.childGit(f.server,"commit","-m","topic with server knowledge");
+  write(join(f.repo,".autoreview.json"),JSON.stringify({knowledge:{maxActiveRulesPerType:1}}));
+  const gate=run(f,"门禁");
+  assert.equal(gate.ok,false); assert.deepEqual(gate.errors.map((e:any)=>e.file),[join(f.server,"docs/knowledge")]);
+  assert.match(gate.errors[0].message,/后端.*2 张活跃规则/);
+  const files=(warnings:any[],code:string)=>warnings.filter(w=>w.code===code).map(w=>w.file);
+  assert.deepEqual(files(gate.warnings,"僵尸/锚点失效"),[knowledgePath(f.web,"rules/R1.md")]);
+  assert.deepEqual(files(gate.warnings,"并存"),[old]);
+  assert.deepEqual(files(gate.warnings,"未提交"),f.repos.map(repo=>join(repo,"docs/knowledge")));
+  const {knowledgeWarnings}=run(f,"开工",["--card",card]);
+  assert.deepEqual(files(knowledgeWarnings,"未提交"),[join(f.web,"docs/knowledge")]);
+  assert.deepEqual(files(knowledgeWarnings,"未填profile"),[knowledgePath(f.server,"profiles.json")]);
+});
+
+test("K4 A2：跨仓拒绝与门禁失败无知识落盘，改正后分仓应用并结算",t=>{
+  const f=multiClues(t), gaps=run(f,"收集").file, original=read(gaps), [server,web]=repoNames;
+  const practice=(repo:string,id:string)=>`${repo}/docs/knowledge/practice/${id}.md`;
+  const index=(repo:string)=>`${repo}/docs/knowledge/index.md`;
+  const newCard=(path:string,id:string)=>({path,content:ruleText(id,{status:"🟡待验证"})});
+  const move={from:practice(server,"Old"),path:`${server}/docs/knowledge/rules/Old.md`,content:ruleText("Old")};
+  write(join(f.repo,move.from),ruleText("Old",{status:"🟡待验证"}));
+  const paths=[newCard(practice(server,"S1"),"S1"),newCard(practice(web,"W1"),"W1")];
+  const [serverIndex,webIndex]=[server,web].map(repo=>read(join(f.repo,index(repo))));
+  const unchanged=()=>{
+    assert.equal(read(gaps),original); assert.equal(read(join(f.repo,index(server))),serverIndex); assert.equal(read(join(f.repo,index(web))),webIndex);
+    assert(paths.every(({path})=>!existsSync(join(f.repo,path)))); assert(existsSync(join(f.repo,move.from)));
+    assert(!existsSync(join(f.repo,move.path))); assert(!existsSync(join(f.repo,"docs/knowledge")));
+  };
+  for (const [bad,reason] of [
+    [newCard(practice("repos/unlisted","X"),"X"),/只允许修改已登记仓库/],
+    [newCard("docs/knowledge/practice/X.md","X"),/只允许修改已登记仓库/],
+    [{...move,path:`${web}/docs/knowledge/rules/Old.md`},/不允许跨仓提升/],
+  ] as const) {
+    fakeDistill(f,proposal([...paths,bad]));
+    assert.throws(()=>run(f,"提炼"),reason); unchanged(); assert(!existsSync(join(f.repo,".dev-loop-coord/plans")));
+  }
+  const edits=[...paths,move,{path:index(server),content:serverIndex+"- [S1](practice/S1.md)\n- [Old](rules/Old.md)\n"},
+    {path:index(web),content:webIndex+"- [W1](practice/W1.md)\n"}];
+  fakeDistill(f,proposal([...edits.slice(0,-1),{path:index(web),content:"[坏链](practice/missing.md)\n"}]));
+  const blocked=run(f,"提炼"); assert(!blocked.gate.ok);
+  assert(blocked.gate.errors.some((e:any)=>e.file===join(f.repo,index(web))));
+  approve(f,blocked); assert.throws(()=>run(f,"提炼",["--apply",blocked.planId]),/知识门禁未通过/); unchanged();
+
+  const fake=fakeDistill(f,proposal(edits)), p=run(f,"提炼"); assert(p.gate.ok,JSON.stringify(p.gate.errors)); unchanged();
+  const input=read(fake.input), ctx=JSON.parse(input.slice(input.indexOf("\n\n")+2));
+  assert.match(input,/path 必须以 repos\[\]\.repo/);
+  assert.deepEqual(ctx.repos.map((r:any)=>[r.repo,r.index,r.profiles,r.cards.length]),[[server,serverIndex,null,2],[web,webIndex,null,1]]);
+  for (const text of ["后端评审缺口","前端评审缺口","未覆盖重试场景"])
+    assert(ctx.pending.some((g:any)=>g.evidence?.includes(text)),text);
+  assert.doesNotMatch(input,/非登记仓原文/);
+  const decision=approve(f,p), flags=["--apply",p.planId];
+  write(f.config,JSON.stringify({repos:[server]}));
+  assert.throws(()=>run(f,"提炼",flags),/预览依据已变化/); unchanged();
+  write(f.config,JSON.stringify({repos:repoNames}));
+  const result=run(f,"提炼",flags); assert(result.applied.complete);
+  for (const {path,content} of edits) assert.equal(read(join(f.repo,path)),content);
+  assert(!existsSync(join(f.repo,move.from)));
+  assert([...readGaps(f.repo).data.values()].every(({gap})=>gap.status==="已处理"));
+  assert.equal(read(result.applied.results.find((r:any)=>r.path===gaps).original),original);
+  rmSync(decision);
+  assert(run(f,"提炼",flags).alreadyProcessed); assert.equal(read(fake.calls).split("\n").filter(Boolean).length,5);
+});
+
+test("K4 A3：开工与门禁同步拒绝非法 repos",t=>{
+  const f=umbrella(t);
+  mkdirSync(join(f.base,"outside")); symlinkSync(f.server,join(f.repo,"repos/link"));
+  for (const repos of [["../outside"],["repos/missing"],["repos/link"],["repos","repos/server"]]) {
+    write(f.config,JSON.stringify({repos}));
+    for (const cmd of ["开工","门禁"]) {
+      const r=subprocess(f,cmd); assert.equal(r.status,1,r.stderr); assert.match(JSON.parse(r.stderr).error.raw,/repos.*(?:不合法|互含嵌套)/);
+    }
+  }
+  for (const repos of [null,[],[2],["."],[f.server],["repos/server/.git/objects"],["repos/server/.","repos/server"]]) {
+    write(f.config,JSON.stringify({repos}));
+    assert.throws(()=>run(f,"开工"),/repos/); assert.throws(()=>run(f,"门禁"),/repos/);
+  }
+  assert(!existsSync(join(f.repo,".dev-loop-coord")));
+});
+
+test("K4 A4：dev-hook 先于同执行引用，按批去重且首月只记失效线索",t=>{
+  const f=fixture(t); writeIndex(f.repo,"R1"); const file=writeRule(f.repo,"R1"), original=read(file), ruleHashes={R1:digest(original)};
+  const dev=(b:ReturnType<typeof recorded>,channel="dev-hook")=>b.fact({type:"规则推送",channel,value:{ruleId:"R1",ruleHash:ruleHashes.R1}});
+  const cite=(b:ReturnType<typeof recorded>,round=1)=>b.review(round,must(1)+receiptText("必修第 1 条 ← [[R1]]"),"必修",ruleHashes);
+  const book=(id:string,batch=id)=>recorded(f,id,at,true,batch);
+  const first=book("first","shared-batch"); dev(first); dev(first); cite(first); cite(first,2);
+  const repeated=book("repeated","shared-batch"); dev(repeated); cite(repeated);
+  const late=book("late"); cite(late); dev(late);
+  const auto=book("automatic"); dev(auto,"review-auto"); cite(auto);
+  dev(book("push-only","split-batch")); cite(book("cite-only","split-batch"));
+  const stats=()=>run(f,"rule-events").stats.find((s:any)=>s.ruleId==="R1");
+  assert.deepEqual([stats().ineffectiveBatches,stats().suspectedIneffective],[1,false]);
+  const second=book("second"); dev(second); cite(second);
+  assert.deepEqual([stats().ineffectiveBatches,stats().suspectedIneffective],[2,true]);
+  const c=run(f,"收集"); assert(c.observeOnly); assert.match(read(c.file),/失效\/表述不清：R1/);
+  assert.equal(run(f,"收集").appended,0);
+  fakeDistill(f,proposal([{path:"docs/knowledge/rules/R1.md",content:original.replace("🟢生效","⚫已废弃")} ]));
+  assert.throws(()=>run(f,"提炼"),/首月仅观测/); assert.equal(read(file),original);
+});
 
 test("K3 A5：开工给出未提交与漏填 profile，门禁只告警仍为 ok",t=>{
   const f=fixture(t); writeIndex(f.repo,"B1"); writeRule(f.repo,"B1");

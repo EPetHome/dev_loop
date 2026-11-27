@@ -4,7 +4,7 @@ import type { KnowledgeConfig } from "../../src/infra/config.ts";
 import { windowStep } from "../../src/core/state.ts";
 import { activeRule } from "../../src/core/knowledge-format.ts";
 import { hash, days, Reader, ref, str, time, entry, mkdir, object, publish, type Notice, type Ref } from "./files.ts";
-import { knowledgeGate } from "./knowledge-gate.ts";
+import { knowledgeGate, type KnowledgePin } from "./knowledge-gate.ts";
 import { sections } from "./markdown.ts";
 import { readBooks, readBugs, ruleEvents, ruleStats } from "./rule-events.ts";
 import { gapsLock, lastDistillation, pendingPlans, statePath } from "./write-plan.ts";
@@ -62,14 +62,14 @@ export function renderGaps(store:ReturnType<typeof readGaps>, additions:Gap[], a
 }
 const flow = (s:string) => windowStep(s) || /^(?:请\s*)?(?:继续|续跑|重试|加轮|停止|放弃|交付|查询|合入|部署|推送|合入[、，,或者和并及\s]*(?:再)?(?:部署|推送))[。！!]*$/.test(s);
 const correction = /^(?:\s|[-*])*(?:我?纠正|更正|纠偏|不对|实际(?:是|应)|应该|应当|改为|不是[\s\S]+而是|不要[\s\S]+(?:应该|改为|要用))/;
-export function observeRules(repo:string,tasks:string,issuesDir:string,cfg:KnowledgeConfig,now:number,baseCommit?:string) {
+export function observeRules(root:string,repos:readonly string[],tasks:string,issuesDir:string,cfg:KnowledgeConfig,now:number,base?:KnowledgePin) {
   const warnings:Notice[] = [];
-  const gate=knowledgeGate(repo,cfg,undefined,baseCommit), books=readBooks(repo,tasks,warnings), bugs=readBugs(repo,issuesDir,warnings,now);
-  const events=ruleEvents(repo,books,bugs,gate.cards), stats=ruleStats(gate.cards,books,events,cfg);
+  const gate=knowledgeGate(repos,cfg,undefined,base), books=readBooks(repos,tasks,warnings), bugs=readBugs(root,issuesDir,warnings,now);
+  const events=ruleEvents(root,books,bugs,gate.cards), stats=ruleStats(gate.cards,books,events,cfg,repos[0]!==root);
   return {gate,books,bugs,events,stats,warnings};
 }
-export function knowledgeSignals(repo:string,tasks:string,issuesDir:string,cfg:KnowledgeConfig,now:number,baseCommit?:string) {
-  const {gate,books,bugs,events,stats,warnings}=observeRules(repo,tasks,issuesDir,cfg,now,baseCommit), findings=new Map<string,Gap>();
+export function knowledgeSignals(repo:string,repos:readonly string[],tasks:string,issuesDir:string,cfg:KnowledgeConfig,now:number,base?:KnowledgePin) {
+  const {gate,books,bugs,events,stats,warnings}=observeRules(repo,repos,tasks,issuesDir,cfg,now,base), findings=new Map<string,Gap>();
   const add=(kind:string,id:unknown,at:string,text:string,source:Ref)=>{
     const value=gap(kind,id,(time(at) ?? Infinity)<=now ? at : iso(now),text,source);
     if (value.text && !findings.has(value.id)) findings.set(value.id,value);
@@ -102,13 +102,17 @@ export function knowledgeSignals(repo:string,tasks:string,issuesDir:string,cfg:K
     }
   }
   for (const bug of bugs) add("漏网问题",bug.incident,bug.at,bug.incident,ref(bug.file));
-  for (const w of gate.report.warnings) if (w.code==="僵尸/锚点失效") add("规则探针",[w.ruleHash,w.code],iso(now),`${w.code}：${w.message}`,ref(w.file));
+  const probeKey=(file:string,ruleHash:string|undefined,type:string)=>repos[0]===repo ? [ruleHash,type] : [file,ruleHash,type];
+  for (const w of gate.report.warnings) if (w.code==="僵尸/锚点失效") add("规则探针",probeKey(w.file,w.ruleHash,w.code),iso(now),`${w.code}：${w.message}`,ref(w.file));
   for (const card of gate.cards.filter(c=>c.status===activeRule)) {
-    const stat=stats.find(s=>s.ruleId===card.id)!;
-    const note=(type:string,text:string,source:Ref=ref(card.file))=>add("规则探针",[card.hash,type],iso(now),`${type}：${card.id}，${text}`,source);
-    if (stat.suspectedFalsePositive) note("疑似误报",`接受异议 ${stat.overturned}/${stat.cited}`,events.find(e=>e.ruleId===card.id && e.event==="overturned")?.source);
+    const stat=stats.find(s=>s.ruleId===card.id && s.source?.file===card.file)!;
+    const sources=events.filter(e=>e.ruleId===card.id && (!card.repo || e.repo===card.repo));
+    const note=(type:string,text:string,source:Ref=ref(card.file))=>add("规则探针",probeKey(card.file,card.hash,type),iso(now),`${type}：${card.id}，${text}`,source);
+    if (stat.suspectedFalsePositive) note("疑似误报",`接受异议 ${stat.overturned}/${stat.cited}`,sources.find(e=>e.event==="overturned")?.source);
+    if (stat.suspectedIneffective) note("失效/表述不清",`${stat.ineffectiveBatches} 批开发已推送但评审仍引用`);
     if (stat.zeroHit) note("僵尸/连续零命中",`连续 ${stat.consecutiveZeroHitBatches} 批同类卡零命中`);
-    if (stat.penetrated) note("穿透",`明确归因的漏网问题 ${stat.penetrated} 张`,events.find(e=>e.ruleId===card.id && e.event==="penetrated")?.source);
+    if (stat.penetrated) note("穿透",`明确归因的漏网问题 ${stat.penetrated} 张`,(sources.find(e=>e.event==="penetrated") ??
+      events.find(e=>e.ruleId===card.id && e.event==="penetrated" && e.repo===null))?.source);
   }
   const newGaps=[...findings.values()].filter(g=>!store.data.has(g.id));
   const queued=[...store.data.values()].map(x=>x.gap).concat(newGaps).filter(g=>g.status===pending);
@@ -126,9 +130,9 @@ export function distillStatus(repo:string, s:KnowledgeSignals, cfg:KnowledgeConf
   return {pendingGaps,daysSinceLastDistill,lastDistilledAt:last === undefined ? null : iso(last),distillReady:!!reason,
     ...(reason && {distillReason:reason,distillCommand:command}),observeOnly:s.observeOnly};
 }
-export function collectGaps(repo:string,tasks:string,issues:string,cfg:KnowledgeConfig,now:number) {
+export function collectGaps(repo:string,repos:readonly string[],tasks:string,issues:string,cfg:KnowledgeConfig,now:number) {
   return gapsLock(repo,()=>{
-    const s=knowledgeSignals(repo,tasks,issues,cfg,now), file=gapsPath(repo);
+    const s=knowledgeSignals(repo,repos,tasks,issues,cfg,now), file=gapsPath(repo);
     // 老表可能已有线索而无需追加；首次仍补记接入时间。没有线索的普通卡不建表。
     if (s.newGaps.length || s.store.adoptedAt===undefined && s.store.data.size) {
       const ids=new Reader(repo).list(join(statePath(repo),"plans")).filter(e=>e.isDirectory() && /^[a-f0-9]{64}$/.test(e.name)).map(e=>e.name);

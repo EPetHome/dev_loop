@@ -110,8 +110,24 @@ export function publish(root: string, path: string, data: string | Buffer, mode 
   } finally { rmSync(temp, {force: true}); }
 }
 export const canonical = (path: string) => {
-  try { return realpathSync(path); } catch (e) { if (!missing(e)) throw e; return resolve(path); }
+  try { return realpathSync.native(path); } catch (e) { if (!missing(e)) throw e; return resolve(path); }
 };
+export function projectRepos(root: string, {repos}: Doc): string[] {
+  if (repos === undefined) return [root];
+  if (!Array.isArray(repos) || !repos.length) throw new Error(".dev-loop-coord.json 的 repos 须为非空字符串数组");
+  const paths = repos.map(name => {
+    try {
+      if (typeof name !== "string" || !name.trim() || name.includes("\\") || isAbsolute(name) || name.split(sep).some(p=>p === ".." || p.toLowerCase() === ".git"))
+        throw new Error("须为项目根内的相对子仓路径");
+      const path = repoPath(root,name);
+      if (path === root || !entry(root,path)?.isDirectory()) throw new Error("须为存在的普通子目录");
+      return repoPath(root,canonical(path));
+    } catch (e) { throw new Error(`.dev-loop-coord.json 的 repos 项 ${JSON.stringify(name)} 不合法：${(e as Error).message}`); }
+  }).sort();
+  if (paths.some((path,i)=>paths.slice(0,i).some(parent=>inside(parent,path))))
+    throw new Error(".dev-loop-coord.json 的 repos 不得重复或互含嵌套目录");
+  return paths;
+}
 export const sha = (value: unknown): value is string => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 // 不从文件名、mtime 或只记到日的日期推断部署时间。
 export const time = (value: unknown): number | undefined => {
