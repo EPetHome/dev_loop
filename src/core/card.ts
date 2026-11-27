@@ -1,8 +1,8 @@
 import { isUtf8 } from "node:buffer";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
-import { commitOf, gitText, repoRoot, historyEnv } from "../infra/git.ts";
-import { digest, errorText, readText } from "../infra/files.ts";
+import { commitOf, gitText, repoRoot, historicalFile, historyEnv } from "../infra/git.ts";
+import { digest, errorText, maybe, readText } from "../infra/files.ts";
 import { inside, isObject, pathPatterns, type Limits } from "../infra/config.ts";
 export class InputError extends Error { category = "输入问题"; }
 export class UnsupportedError extends InputError { category = "不支持"; }
@@ -16,7 +16,7 @@ export type Proof = {
 export const noTest = (test: string) => /^无\s*[:：]/.test(test);
 export const noE2eCommand = "声明了 E2E 场景，却没有执行命令";
 export interface Card {
-  version: 1; name: string; base: string; target: "dev"; host: "pi"; flow: string[]; after: string[];
+  version: 1; name: string; base: string; baseCommit: string; target: "dev"; host: "pi"; flow: string[]; after: string[];
   tasks: { name: string; prompt: string; scope: Scope; test: string; e2e?: Scenario[]; proofs?: Proof[]; 版式?: {草图:string; 页面:string[]} }[]; acceptance?: string;
   limits: Partial<Limits>; profile?: string; profileDefinition?: Profile; extensions?: ExtensionSnapshot;
 }
@@ -84,12 +84,21 @@ function schema(value: unknown, label: string, top = false): Schema {
     return [key,field];
   }));
 }
-function readProfile(repo: string, profile: string): Profile {
-  const path = resolve(repo,"docs/knowledge/profiles.json");
+export const profilePath = "docs/knowledge/profiles.json";
+export function worktreeProfileFile(repo: string) {
+  const file = resolve(repo,profilePath), dir = dirname(file);
+  return maybe(()=>{
+    if ([repo,dirname(dir),dir].every(p=>lstatSync(p).isDirectory()) && lstatSync(file).isFile()) return file;
+  });
+}
+function readProfile(repo: string, baseCommit: string, base: string, profile: string): Profile {
   let raw: unknown;
   try {
-    if (!inside(repo,realpathSync(path)) || !statSync(path).isFile()) throw new InputError("profiles.json 须为项目内的普通文件");
-    raw = JSON.parse(readText(path));
+    const body = historicalFile(repo,baseCommit,profilePath,historyEnv());
+    if (body === undefined) throw new Error(worktreeProfileFile(repo)
+      ? `工作区存在未提交的 ${profilePath}，请先提交到 ${base} 分支`
+      : `${base} 分支中不存在 ${profilePath}`);
+    raw = JSON.parse(body);
   } catch (e) { throw new InputError(`无法读取 Profile「${profile}」：${errorText(e)}`); }
   const profiles = object(object(raw,"profiles.json").profiles,"profiles.json.profiles");
   if (!Object.hasOwn(profiles,profile)) throw new InputError(`profiles.json 未定义 Profile「${profile}」`);
@@ -155,10 +164,11 @@ export function parseDevelopmentCard(content: string, file: string, repo: string
   if (raw.flow.some((s: string) => ["部署", "推送"].includes(s)) && !raw.flow.includes("合入")) throw new InputError("flow 写部署或推送须包含合入");
   if (raw.target !== "dev") throw new InputError("target 必须为 dev，不碰 main");
   const base = text(raw.base ?? raw.target,"base"); if (base === "main" || base.startsWith("-")) throw new InputError("base 不合法或是 main");
-  gitText(repo,["check-ref-format","--branch",base]); commitOf(repo,"refs/heads/"+base);
+  gitText(repo,["check-ref-format","--branch",base]);
+  const baseCommit = commitOf(repo,"refs/heads/"+base,historyEnv());
   const host = raw.host ?? "pi"; if (host !== "pi") throw new InputError("host 只支持 pi");
   const profile = raw.profile === undefined ? undefined : text(raw.profile,"profile");
-  const profileDefinition = profile ? readProfile(repo,profile) : undefined;
+  const profileDefinition = profile ? readProfile(repo,baseCommit,base,profile) : undefined;
   const task = object(raw.tasks[0],"任务",profile ? undefined : taskKeys), name = text(task.name,"任务名");
   const extensions = profileDefinition ? readExtensions(task,profileDefinition.cardSchema,file,repo) : undefined;
   const test = task.test === undefined ? "无：卡未选择测试" : text(task.test, "test"), e2e = task.e2e === undefined ? undefined : parseE2e(task.e2e);
@@ -169,7 +179,7 @@ export function parseDevelopmentCard(content: string, file: string, repo: string
   const ui = task.版式 === undefined ? undefined : object(task.版式,"版式","草图 页面");
   const 版式 = ui && {草图:reference(ui.草图,file,repo,"版式草图"),页面:list(ui.页面,"页面",p=>text(p,"页面"),p=>p)};
   if (版式 && (!版式.页面.length || 版式.页面.some((p:string)=>basename(p)!==p || /[\\/]/.test(p)))) throw new InputError("页面须为非空截图名清单（不含路径）");
-  return { version: 1, name: text(raw.name, "name"), base, target: "dev", host, flow: raw.flow, after: raw.flow.filter((s: string) => order.indexOf(s) >= 2),
+  return { version: 1, name: text(raw.name, "name"), base, baseCommit, target: "dev", host, flow: raw.flow, after: raw.flow.filter((s: string) => order.indexOf(s) >= 2),
     tasks:[{name,prompt:reference(task.prompt,file,repo,"prompt"),scope:parseScope(task.scope),test,e2e,版式,
       proofs:task.proofs === undefined ? undefined : parseProofs(task.proofs,repo)}], limits,
     acceptance:raw.acceptance ? reference(raw.acceptance,file,repo,"acceptance") : undefined,

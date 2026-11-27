@@ -9,7 +9,7 @@ import { planE2e, e2eResult } from "./e2e.ts";
 import { clip, legacyResult, reviewTestSummary } from "./test-summary.ts";
 import { snapshot, differences } from "./snapshot.ts";
 import { executeStaticReview, extensionMaterial, piReviewer, reviewKnowledgeMaterial, windowNoteMaterial } from "./review-call.ts";
-import { snapshotProject } from "./knowledge.ts";
+import { knowledgeWarnings, snapshotProject } from "./knowledge.ts";
 import { Ledger, locked, type Check, type Entry, type Outcome } from "./store.ts";
 import { InputError } from "./card.ts";
 import { onBranch } from "./receive.ts";
@@ -19,7 +19,7 @@ export async function prepare(l:Ledger,j:Entry):Promise<Outcome> {
   }
   onBranch(t); const baseFiles=copyLocal(t); checkPin(cwd,j.sha!,Object.keys(baseFiles)); await projectCommand(t,"setup",join(l.dir,"setup.log"));
   if (!t.e2e) await snapshot(t,cwd,j.sha!,join(l.dir,"snapshot-base.json"),"scenario",{deadline:Date.now()+t.limits.测试.timeoutMin*60000});
-  return {result:"成功",baseFiles,value:{projectKnowledgeHash:snapshotProject(t,j.sha!)}};
+  return {result:"成功",baseFiles,value:{projectKnowledgeHash:snapshotProject(t,j.sha!),knowledgeWarnings:knowledgeWarnings(repo,j.sha!,t.profile)}};
 }
 export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promise<Outcome> {
   const {step}=j, {sha,base,key,hashes,test,e2e,tree,files}=b, cwd=checkWorktree(l.dir), t={...l.task,worktree:cwd,baseCommit:base,test};

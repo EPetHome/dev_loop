@@ -29,6 +29,7 @@ export async function openWindow(l:Ledger,start:Entry) {
     ["| 完成后的窗口原话 | dev-loop 处理 |","|---|---|",...windowCommands.map(([,words,action])=>`| ${words.map(word=>`\`${word}\``).join("、")} | ${action} |`)].join("\n"),prompt,acceptance,
     ...extensionMaterial(t),
     ...(index.length ? ["## 适用知识（按需读取）",index.join("\n")] : []),
+    ...(t.knowledgeWarnings?.length ? ["## 知识加载提示",t.knowledgeWarnings.map(w=>`- ${w}`).join("\n")] : []),
     `最新收货：${s.delivery?.commit || "无"}`,last ? `上轮必修原文（${last.check?.evidence[1]}）：\n${last.value?.items?.join("\n")}` : "",
     ...(t.版式 ? [`截图按页面名交付：${t.版式.页面.join("、")}`] : [])].join("\n\n"));
   const args=["--cwd",t.worktree,"--name",t.executionId,"--model",t.config.developerModel,"--thinking",t.config.developerThinking,

@@ -1,17 +1,59 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { isUtf8 } from "node:buffer";
 import { APP_ROOT } from "../infra/paths.ts";
-import { safeRelative } from "../infra/config.ts";
-import { digest } from "../infra/files.ts";
-import { git, gitBytes, historyEnv } from "../infra/git.ts";
+import { isObject, safeRelative } from "../infra/config.ts";
+import { digest, maybe } from "../infra/files.ts";
+import { git, gitBytes, gitTry, historicalFile, historyEnv } from "../infra/git.ts";
 import { localLink, markdownLinks } from "../infra/markdown.ts";
+import { profilePath, worktreeProfileFile } from "./card.ts";
 import { activeRule, belongsTo, byId, hitsPath, isCardPath, parseKnowledgeCard, retiredRule, trialRule, type KnowledgeCard } from "./knowledge-format.ts";
 import type { Task } from "./store.ts";
 
 export const commonKnowledge = join(APP_ROOT,"knowledge");
 export const projectKnowledge = "docs/knowledge";
 const safePath = (path: string) => safeRelative(path) && !path.includes("\\") && posix.normalize(path) === path;
+
+export function uncommittedKnowledge(repo: string, baseCommit: string) {
+  const env = {...historyEnv(),GIT_CEILING_DIRECTORIES:dirname(repo)};
+  const check = (args: string[], gitEnv: NodeJS.ProcessEnv = env) =>
+    gitTry(repo,["--no-optional-locks","-c","core.fsmonitor=false",...args,"--",projectKnowledge],gitEnv);
+  const tracked = check(["diff","--name-only","--no-renames","--no-ext-diff","--no-textconv","-z",baseCommit]);
+  // 未跟踪检查尊重用户的标准忽略规则（包括全局 excludesFile）。
+  const other = check(["ls-files","--others","--exclude-standard","-z"],{
+    ...env,GIT_CONFIG_GLOBAL:process.env.GIT_CONFIG_GLOBAL,GIT_CONFIG_NOSYSTEM:process.env.GIT_CONFIG_NOSYSTEM
+  });
+  const prefix = projectKnowledge+"/", paths = [tracked,other].flatMap(r=>r.code===0 ? r.stdout.split("\0") : []).filter(path=>{
+    const asset = path.slice(prefix.length);
+    return path.startsWith(prefix) && safePath(asset) && (asset === "index.md" || path === profilePath || isCardPath(asset));
+  });
+  const files = [...new Set(paths)].sort();
+  if (files.length) return {file:join(repo,projectKnowledge),code:"未提交",
+    message:`工作区存在未提交的 \`docs/knowledge/\` 变更（${files.slice(0,5).join("、")}${files.length>5 ? ` 等共 ${files.length} 个` : ""}）；本次仅按起点提交快照，未加载这些工作区改动。`};
+}
+export function missingProfileWarning(repo: string, baseCommit?: string) {
+  const names = maybe(()=>{
+    let body = baseCommit ? historicalFile(repo,baseCommit,profilePath) : undefined;
+    if (body === undefined) {
+      const file = worktreeProfileFile(repo);
+      if (!file) return;
+      const fd = openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+      try {
+        if (!fstatSync(fd).isFile()) return;
+        body = readFileSync(fd,"utf8");
+      } finally {closeSync(fd);}
+    }
+    const raw = JSON.parse(body);
+    if (isObject(raw) && isObject(raw.profiles)) return Object.keys(raw.profiles)
+      .filter(name=>name && name.trim()===name && !/[\0\r\n]/.test(name)).sort((a,b)=>a.localeCompare(b,"zh-CN"));
+  });
+  if (names?.length) return {file:join(repo,profilePath),code:"未填profile",
+    message:`仓库已定义 Profile（${names.join("、")}），但本卡未填写 \`profile\`，仅加载通用知识，项目专属规则未生效。`};
+}
+export function knowledgeWarnings(repo: string, baseCommit: string, profile?: string) {
+  return [uncommittedKnowledge(repo,baseCommit),profile ? undefined : missingProfileWarning(repo,baseCommit)].flatMap(w=>w ? [w.message] : []);
+}
+
 function diskFiles(root: string) {
   const files = new Map<string,Buffer>();
   const visit = (prefix: string) => {

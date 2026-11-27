@@ -9,10 +9,11 @@ import { Project } from "./coordination/history.ts";
 import { archiveText, issues, issueViews } from "./coordination/issues.ts";
 import { monthly } from "./coordination/monthly.ts";
 import { registeredCandidates, collect, confirmationPath, reportSignals, type Decision } from "./coordination/signals.ts";
+import { missingProfileWarning } from "../src/core/knowledge.ts";
 import { loadKnowledgeConfig } from "../src/infra/config.ts";
 import { shellQuote } from "../src/infra/paths.ts";
 import { collectGaps, distillStatus, knowledgeSignals, observeRules } from "./coordination/gaps.ts";
-import { knowledgeGate } from "./coordination/knowledge-gate.ts";
+import { knowledgeBase, knowledgeGate } from "./coordination/knowledge-gate.ts";
 import { distill } from "./coordination/distill.ts";
 import { applyPlan, capturedOriginals, locked, pendingPlans, planId, previewAttempt, savedPlan, type Change, type Plan, type WriteResult } from "./coordination/write-plan.ts";
 
@@ -112,9 +113,12 @@ function preview(o: Options, now: number, recovery?: Plan) {
   const plan = previewAttempt({project:project.root,command:o.command,changes,date:today});
   const opening = o.command === "开工" ? (()=>{
     try {
-      const cfg=loadKnowledgeConfig(o.root), s=knowledgeSignals(o.root,o.tasks,project.setting("issues","issues"),cfg,now);
+      const cardDoc=card ? project.read.doc(card) : undefined;
+      const baseCommit=cardDoc && knowledgeBase(o.root,str(cardDoc.base).trim() || "dev");
+      const cfg=loadKnowledgeConfig(o.root), s=knowledgeSignals(o.root,o.tasks,project.setting("issues","issues"),cfg,now,baseCommit);
+      const profile=cardDoc && cardDoc.profile===undefined ? missingProfileWarning(o.root,baseCommit) : undefined;
       const cmd=`node tools/coordinate.ts 提炼 --project ${shellQuote(o.root)} --tasks-root ${shellQuote(o.tasks)}`;
-      return {...distillStatus(o.root,s,cfg,now,cmd),knowledgeWarnings:[...s.warnings,...s.gate.report.warnings]};
+      return {...distillStatus(o.root,s,cfg,now,cmd),knowledgeWarnings:[...s.warnings,...s.gate.report.warnings,...(profile ? [profile] : [])]};
     } catch (e) {return {distillReady:false,knowledgeWarnings:[{message:String(e)}]};}
   })() : {};
   return {plan, report:{protocol:"coordinate-report/1",project:project.root,command:o.command,mode:"preview",generatedAt:new Date(now).toISOString(),

@@ -1,13 +1,19 @@
 import { isUtf8 } from "node:buffer";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { gitTry, historyEnv } from "../../src/infra/git.ts";
+import { commitOf, gitTry, historyEnv } from "../../src/infra/git.ts";
+import { maybe } from "../../src/infra/files.ts";
 import { localLink, markdownLinks, proseLines } from "../../src/infra/markdown.ts";
 import type { KnowledgeConfig } from "../../src/infra/config.ts";
-import { commonKnowledge, projectKnowledge } from "../../src/core/knowledge.ts";
+import { commonKnowledge, projectKnowledge, uncommittedKnowledge } from "../../src/core/knowledge.ts";
 import { activeRule, belongsTo, coexistence, hitsPath, isCardPath, parseKnowledgeCard, retiredRule } from "../../src/core/knowledge-format.ts";
 import { bytes, entry, Reader, repoPath } from "./files.ts";
 
 export type Overlay = ReadonlyMap<string,string | undefined>;
+const repoEnv = (repo: string) => ({...historyEnv(),GIT_CEILING_DIRECTORIES:dirname(repo)});
+export function knowledgeBase(repo: string, base = "dev") {
+  const r = maybe(()=>gitTry(repo,["show-ref","--verify","--hash","--","refs/heads/"+base],repoEnv(repo)));
+  if (r?.code === 0) return r.stdout.trim();
+}
 const lineCount = (s: string) => s ? s.split(/\r?\n/).length - Number(s.endsWith("\n")) : 0;
 function hasAnchor(text: string, anchor: string) {
   const lines = proseLines(text), seen = new Set<string>();
@@ -23,7 +29,7 @@ function hasAnchor(text: string, anchor: string) {
   }
   return false;
 }
-export function knowledgeGate(repo: string, cfg: KnowledgeConfig, overlay: Overlay = new Map()) {
+export function knowledgeGate(repo: string, cfg: KnowledgeConfig, overlay: Overlay = new Map(), baseCommit?: string) {
   type Diagnostic = {file:string; message:string; code?:string; ruleId?:string; ruleHash?:string};
   const errors:Diagnostic[] = [], warnings:Diagnostic[] = [];
   const error = (file:string, message:string) => errors.push({file,message});
@@ -91,8 +97,7 @@ export function knowledgeGate(repo: string, cfg: KnowledgeConfig, overlay: Overl
   }
   const anchored = cards.filter(c=>c.status!==retiredRule && c.globs.length);
   if (anchored.length) {
-    const listed = gitTry(repo,["--no-optional-locks","ls-files","--cached","--others","--exclude-standard","-z"],
-      {...historyEnv(),GIT_CEILING_DIRECTORIES:dirname(repo)});
+    const listed = gitTry(repo,["--no-optional-locks","ls-files","--cached","--others","--exclude-standard","-z"],repoEnv(repo));
     if (listed.code) warnings.push({file:repo,message:"当前仓库文件清单不可读，不将缺失视为零匹配",code:"锚点未知"});
     else {
       const paths = new Set(listed.stdout.split("\0").filter(p=>p && !p.startsWith(".dev-loop-coord/")));
@@ -110,5 +115,8 @@ export function knowledgeGate(repo: string, cfg: KnowledgeConfig, overlay: Overl
     const file = join(repo,"REVIEW.md");
     if (new Reader(repo).get(file,()=>entry(repo,file)?.isFile())) warnings.push({file,message:coexistence,code:"并存"});
   }
+  const pin = baseCommit ?? knowledgeBase(repo) ?? maybe(()=>commitOf(repo,"HEAD",repoEnv(repo)));
+  const dirty = pin && uncommittedKnowledge(repo,pin);
+  if (dirty) warnings.push(dirty);
   return {report:{ok:errors.length===0,errors,warnings},cards};
 }

@@ -2,7 +2,7 @@ import { mkdirSync, realpathSync, renameSync, mkdtempSync, rmSync } from "node:f
 import { basename, join, resolve } from "node:path";
 import { InputError, readCard } from "../core/card.ts";
 import { inputs, devRef } from "../core/inputs.ts";
-import { readCommonKnowledge, snapshotCommon } from "../core/knowledge.ts";
+import { knowledgeWarnings, readCommonKnowledge, snapshotCommon } from "../core/knowledge.ts";
 import { allTasks, hasLedger, Ledger, locked, ledgerFile, type Task } from "../core/store.ts";
 import { publish } from "../core/view.ts";
 import { loadConfig } from "../infra/config.ts";
@@ -14,13 +14,13 @@ export function startCards(files:string[],edges:string[],words:string,dispatch?:
   if (!files.length) throw new InputError("开工需要开发卡路径");
   let drafts:(Task & {title:string})[];
   try { drafts=files.map(path=>{
-    const {file,repo,card,cardHash}=readCard(resolve(path)), {acceptance,base,after,profile,profileDefinition,extensions}=card, task=card.tasks[0],
+    const {file,repo,card,cardHash}=readCard(resolve(path)), {acceptance,base,baseCommit,after,profile,profileDefinition,extensions}=card, task=card.tasks[0],
       config=loadConfig(repo,!!task.proofs?.length,card.limits,after.includes("部署"));
     commitOf(repo,devRef); if (after.includes("推送")) gitText(repo,["remote","get-url","origin"]);
     if (after.includes("部署") && (!config.deploy?.check || !config.deploy.rollback)) throw new InputError("自动部署须登记 deploy.cmd/check/rollback");
     return {
       ...task,title:card.name,host:"pi",repo,card:file,cardHash,acceptance,base,after,config,limits:config.limits,
-      profile,profileDefinition,extensions,
+      profile,profileDefinition,extensions,knowledgeWarnings:knowledgeWarnings(repo,baseCommit,profile),
       createdAt:iso(),dispatchId:dispatch || null,baseCommit:"",executionId:"",worktree:"",dir:"",branch:"",
       proofs:task.proofs?.map(p=>({...p,before:p.before || ""}))
     };

@@ -23,7 +23,7 @@ export type Task = Omit<Card["tasks"][number],"proofs"> & {
   proofs?: (Proof & {before:string})[]; executionId:string; dir:string; repo:string; card:string; cardHash:string; acceptance?:string;
   host:"pi"; limits:Config["limits"]; config:Config; base:string; baseCommit:string; branch:string; worktree:string;
   createdAt:string; dispatchId:string|null; after:string[];
-  commonKnowledgeHash?:string; projectKnowledgeHash?:string;
+  commonKnowledgeHash?:string; projectKnowledgeHash?:string; knowledgeWarnings?:string[];
 } & Pick<Card,"profile"|"profileDefinition"|"extensions">;
 export interface Hashes { promptHash:string; acceptanceHash:string; e2eHash?:string }
 export interface Check extends Hashes, ReturnType<typeof span> {
@@ -53,7 +53,9 @@ export class Ledger {
     const {rows,torn}=ledgerLines<Entry>(ledgerFile(dir)); this.dir=dir; this.rows=rows; this.torn=torn;
     if (this.rows[0]?.type!=="开工" || !this.rows[0].task) throw new InputError("没有新版开工账本："+dir);
     this.open=this.rows[0]; const t=this.open.task!, ready=this.last("准备好"), baseCommit=ready?.sha || this.rows.find(r=>r.type==="开始" && r.step==="准备")?.sha || "";
-    this.task={...t,baseCommit,projectKnowledgeHash:ready?.value?.projectKnowledgeHash,proofs:t.proofs?.map(p=>({...p,before:p.before || baseCommit}))};
+    this.task={...t,baseCommit,projectKnowledgeHash:ready?.value?.projectKnowledgeHash,
+      knowledgeWarnings:Array.isArray(ready?.value?.knowledgeWarnings) ? ready.value.knowledgeWarnings : t.knowledgeWarnings,
+      proofs:t.proofs?.map(p=>({...p,before:p.before || baseCommit}))};
   }
   last(type:string) { return this.rows.findLast(r=>r.type===type); }
   add(entry:Omit<Entry,"n"|"at">, now=Date.now()) {

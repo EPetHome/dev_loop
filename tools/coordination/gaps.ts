@@ -62,14 +62,14 @@ export function renderGaps(store:ReturnType<typeof readGaps>, additions:Gap[], a
 }
 const flow = (s:string) => windowStep(s) || /^(?:请\s*)?(?:继续|续跑|重试|加轮|停止|放弃|交付|查询|合入|部署|推送|合入[、，,或者和并及\s]*(?:再)?(?:部署|推送))[。！!]*$/.test(s);
 const correction = /^(?:\s|[-*])*(?:我?纠正|更正|纠偏|不对|实际(?:是|应)|应该|应当|改为|不是[\s\S]+而是|不要[\s\S]+(?:应该|改为|要用))/;
-export function observeRules(repo:string,tasks:string,issuesDir:string,cfg:KnowledgeConfig,now:number) {
+export function observeRules(repo:string,tasks:string,issuesDir:string,cfg:KnowledgeConfig,now:number,baseCommit?:string) {
   const warnings:Notice[] = [];
-  const gate=knowledgeGate(repo,cfg), books=readBooks(repo,tasks,warnings), bugs=readBugs(repo,issuesDir,warnings,now);
+  const gate=knowledgeGate(repo,cfg,undefined,baseCommit), books=readBooks(repo,tasks,warnings), bugs=readBugs(repo,issuesDir,warnings,now);
   const events=ruleEvents(repo,books,bugs,gate.cards), stats=ruleStats(gate.cards,books,events,cfg);
   return {gate,books,bugs,events,stats,warnings};
 }
-export function knowledgeSignals(repo:string,tasks:string,issuesDir:string,cfg:KnowledgeConfig,now:number) {
-  const {gate,books,bugs,events,stats,warnings}=observeRules(repo,tasks,issuesDir,cfg,now), findings=new Map<string,Gap>();
+export function knowledgeSignals(repo:string,tasks:string,issuesDir:string,cfg:KnowledgeConfig,now:number,baseCommit?:string) {
+  const {gate,books,bugs,events,stats,warnings}=observeRules(repo,tasks,issuesDir,cfg,now,baseCommit), findings=new Map<string,Gap>();
   const add=(kind:string,id:unknown,at:string,text:string,source:Ref)=>{
     const value=gap(kind,id,(time(at) ?? Infinity)<=now ? at : iso(now),text,source);
     if (value.text && !findings.has(value.id)) findings.set(value.id,value);

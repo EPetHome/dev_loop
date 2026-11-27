@@ -58,7 +58,9 @@ bin/loop 查询 --all --brief --json
 - `tasks[].版式`：如 `{ "草图": "页面草图.md", "页面": ["首页", "结果页"] }`。交付附 `首页.png`、`结果页.png` 等截图；页面可写完整截图名。不齐不收货，只发回补图，不扣轮。评审读草图及图像。
 - `tasks[].e2e`：场景 `id`、`checks`、可选 `paths`、`dependencies`。从收货版本和 dev 的合并基点选跑（含删除、改名两端）；没设路径则每次跑。`checks` 为名字或 `{ "id": "完成通知数", "expected": 1 }`。[项目报告格式](docs/参考-运行细节.md#e2e-项目报告)。
 - `tasks[].proofs`：防复发证明，登记 `issue`、`testFiles`、`test`、`beforeActual`、`expected`、一个 `testName` 或 `scenario` / `checkpoint`。`before` 默认准备时起点，可填本地旧提交。`proofTestDirs` 在项目配置登记。[证明报告](docs/参考-运行细节.md#防复发证明报告)。
-- 可选顶层 `profile`（例如 `"后端"`）对应项目 `docs/knowledge/profiles.json` 的同名项。未填写走原白名单；填写后，`tasks[0]` 可在内核字段之外填 `cardSchema` 声明的字段。未知字段、内核重名、缺 Profile 或启用第一期预留项会在启动时拒绝。扩展字段及 `file` 原文在开工时固定，进入 Pi 开场与独立评审，不传给测试或部署命令。[Schema 与知识卡格式](docs/参考-运行细节.md#卡类-profile-与渐进知识)。
+- 可选顶层 `profile`（例如 `"后端"`）对应 `docs/knowledge/profiles.json` 的同名项。开工从卡的本地 `base` 分支提交读取，不读工作区版本；只在工作区新增时，填了 `profile` 的卡须先把文件提交到 `base`。未填写走原白名单；填写后，`tasks[0]` 可在内核字段之外填 `cardSchema` 声明的字段。未知字段、内核重名、缺 Profile 或启用第一期预留项会在启动时拒绝。扩展字段及 `file` 原文在开工时固定，进入 Pi 开场与独立评审，不传给测试或部署命令。[Schema 与知识卡格式](docs/参考-运行细节.md#卡类-profile-与渐进知识)。
+
+两类知识告警不阻断执行：未提交的 `docs/knowledge/` 知识变更会列出文件示例，项目快照不含这些改动；仓库已定义 Profile 而卡未填 `profile` 时，会列出可选名称并提示只使用 `通用` 类别。告警在 `启动`、`准备`、`查询 --json`、`summary.md` 和 Pi 开场可见。准备时的记录取代开工记录，后续查询不重扫工作区。
 
 ## 配置
 
@@ -95,9 +97,9 @@ bin/loop 查询 --all --brief --json
 
 ## 协调工具：开工复盘、收单和体检
 
-开工前可用 `node tools/coordinate.ts 开工 --project <项目目录> --card <待开工卡>` 只读预览上一批信号、关单证据及待沉淀条数，达阈值才显示完整提炼命令。`查询`、`体检`、`月报 --month YYYY-MM`、`候选决定 --decision <文件>`（已有历史候选）也使用 `--project`。
+开工前可用 `node tools/coordinate.ts 开工 --project <项目目录> --card <待开工卡>` 只读预览上一批信号、关单证据及待沉淀条数，达阈值才显示完整提炼命令。指定卡时，`knowledgeWarnings` 按卡的 `base` 检查未提交知识，并提示是否漏填 `profile`。`查询`、`体检`、`月报 --month YYYY-MM`、`候选决定 --decision <文件>`（已有历史候选）也使用 `--project`。
 
-知识子命令：`门禁` 校验知识格式并报告告警；`rule-events` 从账本与原件现算使用统计；`收集` 只去重追加本机 `gaps.md`；`提炼` 调只读模型并预览提案。只有收到本人批准、登记决定文件后，才能在原参数后加 `--apply <planId>`。不改 PA，不代投递或上线。[输入及归档格式](docs/参考-运行细节.md#协调工具的输入和存档)。
+知识子命令：`门禁` 校验知识格式并报告告警；相对 `dev`（没有则用 `HEAD`）的未提交知识变更只提示，不影响 `ok`；`rule-events` 从账本与原件现算使用统计；`收集` 只去重追加本机 `gaps.md`；`提炼` 调只读模型并预览提案。只有收到本人批准、登记决定文件后，才能在原参数后加 `--apply <planId>`。不改 PA，不代投递或上线。[输入及归档格式](docs/参考-运行细节.md#协调工具的输入和存档)。
 
 ## 自检
 
