@@ -1,0 +1,31 @@
+{
+  "profiles": {
+    "前端": {
+      "knowledge": ["界面"],
+      "cardSchema": {
+        "文案补充": {"type": "file"},
+        "视觉覆盖": {
+          "type": "object",
+          "properties": {
+            "动效": {"type": "string"},
+            "主题说明": {"type": "string"}
+          }
+        }
+      }
+    },
+    "视觉页": {
+      "knowledge": ["界面"],
+      "cardSchema": {
+        "视觉规格": {
+          "type": "object",
+          "required": true,
+          "properties": {
+            "配色与字体": {"type": "string", "required": true},
+            "动效": {"type": "string", "required": true},
+            "每块文案": {"type": "file", "required": true}
+          }
+        }
+      }
+    }
+  }
+}

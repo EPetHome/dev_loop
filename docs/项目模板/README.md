@@ -10,6 +10,7 @@
 | `项目根/CLAUDE.md` | 只引用 AGENTS.md |
 | `项目根/.autoreview.json.示例` | 本机配置样板，替换占位内容后另存为 `.autoreview.json`，不进仓库 |
 | `项目根/.gitignore.示例` | 本机才有的文件，写进项目的 `.git/info/exclude` 或项目的 `.gitignore` |
+| [`项目根/docs/knowledge/profiles.json.示例`](项目根/docs/knowledge/profiles.json.示例) | 可原样复制为 `docs/knowledge/profiles.json`：`前端` 用于继承设计令牌的常规迭代，`视觉页` 用于开工前必填视觉规格的新视觉页、品牌页或换主题 |
 
 项目里推荐的文档位置：
 
