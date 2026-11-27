@@ -17,6 +17,7 @@
 - `docs/prompt/`：方案和提示词
 - `docs/batches/<批次>/开发卡.json`：每批一张卡
 - `docs/baseline/`：基线
+- `docs/knowledge/`：项目层知识库（`index.md`、`rules/`、`practice/`，按需加 `profiles.json`；有现成规范或首次提炼落盘时再建，无需预建空目录）
 - `issues/`：问题单
 
 写法统一看 [写法](../写法-需求提示词与验收标准.md)，项目里不另写一份。
@@ -36,7 +37,7 @@
 | 类别 | 检查什么 |
 |---|---|
 | 跑得起来 | `.autoreview.json`：`localFiles`、`setup`、`deploy`；开发卡 `test`。按项目需要登记，未采用的项说明原因 |
-| 判断依据 | `REVIEW.md`、功能地图、种子数据、提示词或卡上独立验收标准。没有回查候选的 `REVIEW.md` 暂缓 |
+| 判断依据 | `docs/knowledge/`（旧项目仍兼容根目录 `REVIEW.md`，二者并存时只读 `docs/knowledge/`）、功能地图、种子数据、提示词或卡上独立验收标准 |
 | 动手工具 | `verify` skill 提供启动、就绪、重置、清理跑法；功能地图逐条对应仓库内固定的 E2E 脚本 |
 | 管理沉淀 | `AGENTS.md`、项目问题单目录、开发卡与批次目录。协调产物 `.dev-loop-coord/` 本机保存 |
 
