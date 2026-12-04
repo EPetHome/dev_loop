@@ -86,7 +86,9 @@ bin/loop 续跑 "$executionId" --if-stop "$token" --json
 
 `需求疑问`（含忙窗当前疑问）、`开发推不动`、Pi 本人中止接收 `答复`；`环境修不好`、`轮数用完`、本执行被 `停止` 接收 `续跑`。轮数用完的续跑仍是原来的加一轮，不是临时故障重试。无当前待处置事件、被前置卡停止、已放弃/释放、或有未闭合的部署恢复时不发布 `control`。旧账本无需迁移；没有本协议的旧投影不可据此发条件命令。
 
-在原命令的卡锁内核对。成功回执含 `{executionId,guard:token,accepted:true,status,...}`；保留原话，普通账本行附 `stopGuard`。同一事件的心跳以及给同一疑问补记「等本人」不换 token；即使新疑问文字相同，旧 token 也不能推进它。拒收退出 1，`error.category` 为 `停顿条件拒收`，`error.result` 为 `{executionId,guard:token,accepted:false,refused}`。`scene_changed` 表示执行不符、停顿已变或已被处理；token 仍匹配但不能做该动作时为 `action_not_allowed`；有效动作的话为空时为 `invalid_input`。拒收不写答复、续跑或加轮。缺少结构化回执（如锁或进程异常）不是确认受理；应重查，不得无条件代发。
+在原命令的卡锁内核对。成功回执含 `{executionId,guard:token,accepted:true,status,...}`。同一事件的心跳以及给同一疑问补记「等本人」不换 token；即使新疑问文字相同，旧 token 也不能推进它。拒收退出 1，`error.category` 为 `停顿条件拒收`，`error.result` 为 `{executionId,guard:token,accepted:false,refused}`。`scene_changed` 表示执行不符、停顿已变或已被处理；token 仍匹配但不能做该动作时为 `action_not_allowed`；有效动作的话为空时为 `invalid_input`。拒收不写答复、续跑或加轮。
+
+带条件动作只追加一条含 `stopGuard` 的账本记录。带话续跑保留「答复」类型和原文；需要加轮时同条记录 `level/count`，解除本执行停止时同条记录 `resumeStop`（原停止行号）。写入未到行末 LF，动作不生效，原停顿仍在时可带原条件重送；完整登记后即使丢了回执，也不再受理同一条件。缺少结构化回执时应重查，不得无条件代发。
 
 ### 区分复测故障和下游恢复
 

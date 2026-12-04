@@ -91,7 +91,7 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
     throw new InputError("话不能为空");
   }
   const abandon=command==="放弃", result=locked(dir,l=>{
-    const s=state(l), {executionId}=l.task, audit=guarded ? {stopGuard:guard} : {};
+    const s=state(l), {executionId}=l.task;
     if (guarded) {
       const scene=stopControl(l,s);
       if (executionId!==target || (o.values["--task"]!==undefined && o.values["--task"]!==l.task.name) || scene?.control.token!==guard)
@@ -111,12 +111,21 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
       throw new InputError("答复只在有疑问、等本人或本人中止时接收");
     const add=command==="加轮" ? Number(files[1]) : s.wait?.wait==="轮数用完" ? 1 : 0;
     if (command==="加轮" && (!Number.isSafeInteger(add) || add<1 || s.wait?.wait!=="轮数用完")) throw new InputError("仅在轮数用完时指定正整数加轮");
-    if (add) l.add({type:"加轮",level:s.wait!.level,count:add,text:words || `${command} ${add}`,...audit});
     const resumeWindow=s.wait?.wait==="环境修不好" && s.wait.step==="开窗口" && s.settled?.ending==="error";
     const talk=resumeWindow || s.wait?.wait!=="环境修不好" && !!words || s.wait?.wait==="开发推不动" || s.wait?.wait==="需求疑问" || s.suspended;
     const intent={...(talk && {todo:words ? "本人答复："+words : "继续按当前待办；有疑问先提问。"}),...(resumeWindow && {step:"开窗口" as const})};
-    if (words) l.add({type:"答复",text:words,...intent,...audit});
-    if (!add && !words || command==="续跑" && s.stop) l.add({type:"续跑",text:words || "续跑",...(!words && intent),...audit});
+    const round=add ? {type:"加轮",level:s.wait?.level,count:add,text:words || `${command} ${add}`} : undefined;
+    const reply=words ? {type:"答复",text:words,...intent} : undefined;
+    const resume={type:"续跑",text:words || "续跑",...(!words && intent)};
+    if (guarded) {
+      // 原话、轮数、解除停止及消费条件共用一个 LF 提交帧；保留答复类型供窗口和评审读取。
+      l.add({...(reply ?? round ?? resume),level:round?.level,count:round?.count,
+        stopGuard:guard,resumeStop:command==="续跑" ? s.stop?.n : undefined});
+    } else {
+      if (round) l.add(round);
+      if (reply) l.add(reply);
+      if (!round && !reply || command==="续跑" && s.stop) l.add(resume);
+    }
     return {executionId,reused:false,running:s.windowLive,status:publish(l),...(guarded && {guard,accepted:true})};
   });
   wake(dir); if(abandon) await worker(dir,{step:"放弃"}).catch(()=>{}); return result;

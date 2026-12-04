@@ -16,7 +16,8 @@ export const online=(step?:Step)=>step==="部署" || step==="退回";
 export const pendingDeploy=({rows}:Ledger)=>rows.findLast(r=>r.type==="部署开始" && !rows.some(e=>
   e.type==="部署已回退" && e.repair===r.ref || e.type==="部署" && e.ref===r.ref && /^(已部署|部署失败，已回退)/.test(e.check?.result || "")));
 export const projectedStop = (l:Ledger):Entry|undefined => {
-  const stop=l.last("停"); if (stop && (stop.result==="已放弃" || stop.n>(l.last("续跑")?.n || 0))) return stop;
+  const stop=l.last("停");
+  if (stop && (stop.result==="已放弃" || !l.rows.some(r=>r.n>stop.n && (r.type==="续跑" || r.resumeStop===stop.n)))) return stop;
   return l.open.deps?.flatMap(id=>{ const dir=join(l.dir,"..",id); return hasLedger(dir) ? [projectedStop(new Ledger(dir))] : []; }).find(Boolean);
 };
 export const windowCommands=[
@@ -74,7 +75,8 @@ export function state(l:Ledger, evaluate=true) {
     && (merged || r.key===key || step==="释放"));
   const returned=(step:Step)=>rows.filter(r=>r.type==="发回" && r.step===step && r.count===1);
   const levels={复测:t.limits.测试,评审:t.limits.开发评审,部署:t.limits.部署},
-    allowance=(step:keyof typeof levels)=>levels[step].maxRepairs+rows.filter(r=>r.type==="加轮" && r.level===step).reduce((n,r)=>n+(r.count || 0),0);
+    allowance=(step:keyof typeof levels)=>levels[step].maxRepairs+rows.filter(r=>
+      r.level===step && (r.type==="加轮" || r.type==="答复" && r.stopGuard)).reduce((n,r)=>n+(r.count || 0),0);
   const done=Boolean(merged || proofs?.verified
     || !t.after.length && proofs?.test?.check?.result==="没验证" && proofs.review?.check?.result==="通过" && !proofs.review.blocker)
     && t.after.every(step=>side(step)) && (!t.after.length || !!side("释放"));

@@ -33,6 +33,12 @@ const submit = (f: Fixture, task: Task, content: string) => {
 const getTask = (dir: string) => new Ledger(dir).task;
 const controls = (dir: string) => new Ledger(dir).rows.filter(r=>["答复","续跑","加轮"].includes(r.type));
 const openRows = (dir: string) => new Ledger(dir).rows.filter(r=>r.type==="开工");
+async function settleWindow(dir: string) {
+  const pid=state(new Ledger(dir),false).window?.owner?.pid, event=randomUUID();
+  assert(pid);
+  appendFileSync(join(dir,"window-control.jsonl"),JSON.stringify({id:event,pid,type:"settle"})+"\n");
+  await until(dir,()=>jsonLines<{id:string}>(join(dir,"window-control-ack.jsonl")),rows=>rows.some(r=>r.id===event));
+}
 async function observe(call: Fixture["call"], args: string[]) {
   try {return {code:0,receipt:await call(args)};}
   catch (e: any) {
@@ -138,11 +144,6 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
     await f.call(["准备",id]); await f.call(["开窗口",id]);
     const task=getTask(dir), live=()=>state(new Ledger(dir));
     await until(dir,()=>live().busy,Boolean);
-    const settle = async () => {
-      const event=randomUUID();
-      appendFileSync(join(dir,"window-control.jsonl"),JSON.stringify({id:event,pid:live().window?.owner?.pid,type:"settle"})+"\n");
-      await until(dir,()=>jsonLines<{id:string}>(join(dir,"window-control-ack.jsonl")),rows=>rows.some(r=>r.id===event));
-    };
     const question="保留旧入口吗？\n请决定。", first=token((await ask(f,task,question)).status);
     assert.equal(token(await query(f,id)),first);
     await tick(f,id); const before=getJson(receipt.status);
@@ -150,7 +151,7 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
     assert.equal(heartbeat.state,"working"); assert(heartbeat.updatedAt>before.updatedAt);
     assert.equal(heartbeat.seq,before.seq); assert.equal(token(heartbeat),first);
 
-    await settle(); await tick(f,id);
+    await settleWindow(dir); await tick(f,id);
     const asleep=await query(f,id);
     assert.equal(asleep.state,"input_required"); assert.equal(asleep.ledger.waiting.detail,question);
     assert.equal(token(asleep),first); assert.equal(token(getJson(receipt.status)),first);
@@ -172,7 +173,7 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
 
     const second=token((await ask(f,task,question)).status);
     assert.notEqual(second,first);
-    await settle(); await tick(f,id);
+    await settleWindow(dir); await tick(f,id);
     assert.equal(token(await query(f,id)),second);
     await refused(f,answer,"scene_changed");
     const otherCard=write(join(f.repo,"other.json"),JSON.stringify({...f.raw,name:"other"}));
@@ -231,6 +232,69 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
     assert.deepEqual(controls(task.dir).map(r=>[r.type,r.stopGuard]),[["续跑",first],["加轮",second]]);
     t.diagnostic(JSON.stringify({executionId:id,temporary:unverified,retried,ordinary,recovery:product.ledger.recovery.pendingDeploy,
       allowanceBefore:product.loop.testAllowance,allowanceAfter:added.status.loop.testAllowance}));
+  });
+
+  for (const scene of ["轮数用完","已停止"]) test(`A2 返修 · 原子续跑：${scene}带话，在提交帧前后中断`,async t=>{
+    const f=project(t,{card:{limits:{测试:{maxRepairs:1}}}}), task=await f.prepare(), {executionId:id,dir}=task;
+    const round=scene==="轮数用完";
+    if (round) {
+      await submit(f,task,"bad\n");
+      assert.equal((await observe(f.call,["复测",id])).code,1);
+      await tick(f,id);
+    } else await f.call(["停止",id]);
+    const before=await query(f,id), guard=token(before), words="  保留原话，继续办理。\r\n\t第二行。  \n";
+    assert.equal(before.state,round ? "input_required" : "cancelled");
+    if (round) assert.equal(before.ledger.waiting.reason,scene);
+    const args=action("续跑",id,guard,"--text-file",write(join(f.base,"continuation.txt"),words));
+    const ledger=join(dir,"ledger.jsonl"), original=readFileSync(ledger,"utf8"), answers=join(dir,"answers.jsonl");
+    const plug=write(join(f.base,"interrupt-resume.mjs"),`
+      import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+      const append=fs.appendFileSync;
+      fs.appendFileSync=(file,data,...options)=>{
+        if (file!==${JSON.stringify(ledger)} || !String(data).includes(${JSON.stringify(guard)})) return append(file,data,...options);
+        if (process.env.TEST_RESUME_FAULT==='short-write') {
+          append(file,String(data).slice(0,-1),...options);
+          throw Object.assign(new Error('ENOSPC: fixture omitted commit LF'),{code:'ENOSPC'});
+        }
+        append(file,data,...options);
+        process.kill(process.pid,'SIGKILL');
+      }; syncBuiltinESMExports();`);
+    const interrupt=(mode: string)=>f.call(args,f.repo,{
+      NODE_OPTIONS:[f.env.NODE_OPTIONS,"--import="+pathToFileURL(plug).href].filter(Boolean).join(" "),TEST_RESUME_FAULT:mode
+    });
+
+    await assert.rejects(interrupt("short-write"),{code:1,stderr:/ENOSPC: fixture omitted commit LF/});
+    const torn=readFileSync(ledger,"utf8");
+    assert(torn.startsWith(original) && torn.endsWith("}") && torn.includes(guard));
+    const notCommitted=await query(f,id);
+    assert.equal(token(notCommitted),guard); assert.equal(notCommitted.state,before.state);
+    assert.equal(notCommitted.seq,before.seq); assert.equal(notCommitted.loop.testAllowance,before.loop.testAllowance);
+    assert.deepEqual(controls(dir),[]); assert(!existsSync(answers));
+
+    // 重送原条件并在第一条落盘后杀进程：旧实现只落了加轮或答复，尚未写完同一动作。
+    await assert.rejects(interrupt("after-first-append"),{signal:"SIGKILL"});
+    const committed=readFileSync(ledger,"utf8"); assert(committed.startsWith(torn+"\0\n"));
+    const after=await query(f,id), rows=controls(dir);
+    assert.equal(after.state,"working"); assert.equal(after.loop.control,undefined);
+    assert.equal(after.loop.testAllowance,before.loop.testAllowance+(round ? 1 : 0));
+    assert.equal(after.loop.answerCount,1);
+    assert(after.loop.pendingReturn.includes("本人答复："+words));
+    assert.deepEqual(rows.map(r=>[r.type,r.text,r.stopGuard]),[["答复",words,guard]]);
+    const replay=await refused(f,args,"scene_changed");
+    assert.equal(readFileSync(ledger,"utf8"),committed);
+
+    // 账本后续仍能重建答复投影，送进替身开发窗口，并进入真实评审输入。
+    await f.pump(dir,l=>state(l,false).busy,{pulse:()=>tick(f,id)});
+    await submit(f,task,"fixed in isolated task\n"); await settleWindow(dir);
+    const done=await f.pump(dir,l=>Boolean(l.last("完成")),{pulse:()=>tick(f,id)});
+    const reviewInput=done.last("评审")?.check?.evidence.find(p=>p.includes("review-input")); assert(reviewInput);
+    assert.equal(readFileSync(reviewInput,"utf8").split(words).length-1,1);
+    const deliveries=jsonLines<{content:string}>(join(dir,"inbox.jsonl")).filter(r=>r.content.includes("本人答复："+words));
+    assert.equal(deliveries.length,1);
+    assert.deepEqual(jsonLines<{text:string}>(answers).map(r=>r.text),[words]);
+    t.diagnostic(JSON.stringify({executionId:id,scene,beforeLF:{state:notCommitted.state,seq:notCommitted.seq},
+      afterLF:{state:after.state,seq:after.seq,allowance:after.loop.testAllowance,answerCount:after.loop.answerCount},
+      replay:replay.refused,windowDeliveries:deliveries.length,review:done.last("评审")?.check?.result}));
   });
 
   test("A3 · 部署替身回退运行中，与复测结论分开；完成回退清除待恢复",async t=>{

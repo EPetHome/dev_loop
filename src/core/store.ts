@@ -42,7 +42,7 @@ export interface Outcome { result:string; kind?:Kind; text?:string; check?:Check
 export interface Entry extends Partial<Job>, Partial<Outcome> {
   type:string; n:number; at:string; ref?:number; owner?:Identity; todo?:string; wait?:Wait; rule?:number; status?:string;
   sent?:number[]; ending?:string; aborted?:boolean; context?:number; error?:string; level?:"复测"|"评审"|"部署"; count?:number;
-  task?:Task; batch?:string[]; deps?:string[]; limit?:number; instruction?:string; stopGuard?:string; proof?:Hashes; boundTree?:string;
+  task?:Task; batch?:string[]; deps?:string[]; limit?:number; instruction?:string; stopGuard?:string; resumeStop?:number; proof?:Hashes; boundTree?:string;
   channel?:"dev-hook"|"review-auto";
 }
 export const ledgerFile = (dir:string) => join(dir,"ledger.jsonl");
