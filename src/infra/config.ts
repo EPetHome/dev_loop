@@ -1,18 +1,25 @@
+import { readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
-import { errorText, optionalJson, readJson } from "./files.ts";
+import { errorText, ifPresent, readJson } from "./files.ts";
 import { APP_ROOT } from "./paths.ts";
 export type Limits = Record<"测试" | "开发评审" | "部署", {maxRepairs:number; timeoutMin:number}>;
 export const defaults = () => readJson<Config>(resolve(APP_ROOT,"config/defaults.json"));
-const projectConfig = (repo: string) => optionalJson<any>(resolve(repo,".autoreview.json"));
+// 缺文件也作为一次读取的结果传下去，不重新查找 .autoreview.json。
+export const readProjectConfig = (repo: string) => ({content:ifPresent(() => readFileSync(resolve(repo,".autoreview.json")))});
+function projectConfig({content}: ReturnType<typeof readProjectConfig>) {
+  if (content === undefined) return;
+  try { return JSON.parse(content.toString("utf8")); }
+  catch { throw new Error(".autoreview.json 不是合法 JSON"); }
+}
 export const isObject = (v: any) => v !== null && typeof v === "object" && !Array.isArray(v);
 export interface DeployConfig { cmd: string; check?: string; rollback?: string; timeoutMin: number; env: Record<string,string> }
-export function loadDeploy(repo: string): DeployConfig | undefined {
+function parseDeploy(cfg: any, defaultTimeoutMin: number): DeployConfig | undefined {
   try {
-    const cfg = projectConfig(repo)?.deploy; if (cfg === undefined) return;
+    if (cfg === undefined) return;
     if (!isObject(cfg)) throw new Error("须为对象");
     for (const key of ["cmd","check","rollback"]) if ((key === "cmd" || cfg[key] !== undefined) && !safeRelative(cfg[key]))
       throw new Error(key + " 须为仓库内可执行文件的相对路径");
-    const timeoutMin = cfg.timeoutMin ?? defaults().limits.部署.timeoutMin;
+    const timeoutMin = cfg.timeoutMin ?? defaultTimeoutMin;
     if (!Number.isInteger(timeoutMin) || timeoutMin < 1 || timeoutMin > 240) throw new Error("timeoutMin 须为 1–240 的整数");
     const env = cfg.env === undefined ? {} : cfg.env;
     if (!isObject(env) || Object.entries(env).some(([k,v])=> !/^[A-Z][A-Z0-9_]*$/.test(k) || k.startsWith("LOOP_") || typeof v !== "string"))
@@ -53,10 +60,10 @@ function mergeKnowledge(base: KnowledgeConfig, override: unknown): KnowledgeConf
   if (cfg.distillCmd !== "" && !safeRelative(cfg.distillCmd)) throw new Error("knowledge.distillCmd 须为仓库相对可执行文件路径");
   return cfg;
 }
-export const loadKnowledgeConfig = (repo: string) => mergeKnowledge(defaults().knowledge,projectConfig(repo)?.knowledge);
+export const loadKnowledgeConfig = (repo: string) => mergeKnowledge(defaults().knowledge,projectConfig(readProjectConfig(repo))?.knowledge);
 
-export function loadConfig(repo: string, proofs = false, limits?: Partial<Limits>, autoDeploy = false): Config {
-  const raw = projectConfig(repo) ?? {}, base = defaults(); if (!isObject(raw)) throw new Error(".autoreview.json 须为对象");
+export function loadConfig(repo: string, proofs = false, limits?: Partial<Limits>, autoDeploy = false, source = readProjectConfig(repo)): Config {
+  const raw = projectConfig(source) ?? {}, base = defaults(); if (!isObject(raw)) throw new Error(".autoreview.json 须为对象");
   const cfg = {...base,...Object.fromEntries(Object.entries(raw).filter(([k])=>Object.hasOwn(base,k))),proofTestDirs:proofs ? raw.proofTestDirs : undefined};
   cfg.knowledge = mergeKnowledge(base.knowledge,raw.knowledge);
   cfg.retry = {...base.retry,...raw.retry}; const integer = (n: number, min: number) => Number.isSafeInteger(n) && n >= min;
@@ -76,7 +83,7 @@ export function loadConfig(repo: string, proofs = false, limits?: Partial<Limits
     if (!integer(level.maxRepairs,0) || !integer(level.timeoutMin,1)) throw new Error("限额 maxRepairs 须为非负整数、timeoutMin 须为正整数");
     cfg.limits[k] = level;
   }
-  try { cfg.deploy = loadDeploy(repo); } catch (e) { if (autoDeploy) throw e; }
+  try { cfg.deploy = parseDeploy(raw.deploy,base.limits.部署.timeoutMin); } catch (e) { if (autoDeploy) throw e; }
   if (raw.snapshot!==undefined && !safeRelative(raw.snapshot)) throw new Error("snapshot 须为仓库内可执行文件的相对路径");
   return {...cfg,snapshot:raw.snapshot};
 }

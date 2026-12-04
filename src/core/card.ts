@@ -2,7 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { commitOf, gitText, repoRoot, historicalFile, historyEnv } from "../infra/git.ts";
-import { digest, errorText, maybe, readText } from "../infra/files.ts";
+import { errorText, maybe } from "../infra/files.ts";
 import { inside, isObject, pathPatterns, type Limits } from "../infra/config.ts";
 export class InputError extends Error { category = "输入问题"; }
 export class UnsupportedError extends InputError { category = "不支持"; }
@@ -185,9 +185,7 @@ export function parseDevelopmentCard(content: string, file: string, repo: string
     acceptance:raw.acceptance ? reference(raw.acceptance,file,repo,"acceptance") : undefined,
     ...(profile && {profile,profileDefinition,extensions})};
 }
-export function readCard(file: string) {
-  try {
-    file = realpathSync(file); const repo = realpathSync(repoRoot(dirname(file))), content = readText(file);
-    return { file, repo, card: parseDevelopmentCard(content, file, repo), cardHash: digest(content) };
-  } catch (e) { if (e instanceof InputError) throw e; throw new InputError(errorText(e)); }
+export function readCardSource(file: string) {
+  file = realpathSync(file);
+  return {file, repo:realpathSync(repoRoot(dirname(file))), content:readFileSync(file)};
 }

@@ -37,7 +37,7 @@ after(() => {
   try { assertNoFixtureProcesses(...fixtureBases); }
   finally { if (compileCache) rmSync(compileCache, {recursive: true, force: true}); }
 });
-export function fixture(t:{after(f:()=>any):any}, options:{test?:string;reviewer?:string;config?:any;card?:any;cliTimeoutMs?:number;tasksName?:string;pollMs?:number}={}) {
+export function fixture(t:{after(f:()=>any):any}, options:{test?:string;reviewer?:string;config?:any;card?:any;cliTimeoutMs?:number;tasksName?:string;pollMs?:number;publicBin?:boolean}={}) {
   // 同一测试文件反复开 CLI；只给这些子进程复用 Node 的临时编译缓存。
   if (!process.env.NODE_COMPILE_CACHE && process.env.NODE_DISABLE_COMPILE_CACHE !== "1") {
     compileCache ??= mkdtempSync(join(tmpdir(), "dev-loop-compile-"));
@@ -65,8 +65,10 @@ export function fixture(t:{after(f:()=>any):any}, options:{test?:string;reviewer
   const launch=writeFixtureScript(join(base,"fake-launch.cjs"),"node",`import(${JSON.stringify(new URL("./fake-window.ts",import.meta.url).href)}).then(m=>m.fakeWindow()).catch(e=>{console.error(e);process.exitCode=1;});\n`);
   const model=writeFixtureScript(join(base,"fake-pi.cjs"),"node",`const fs=require('node:fs'),f=process.env.LOOP_TASK_DIR+'/model'; process.stdout.write(fs.existsSync(f)?fs.readFileSync(f,'utf8'):'等本人');\n`);
   const env:NodeJS.ProcessEnv={...process.env,...fixtureOwner(base),LOOP_TASK_DIR:undefined,LOOP_ROLE:undefined,LOOP_JOB:undefined,LOOP_WAKE:"manual",LOOP_TASKS_ROOT:root,LOOP_LAUNCH_CMD:launch,PI_BIN:model,PATH:dirname(NODE)+":"+process.env.PATH,TMPDIR:fixtureTmp(root)};
-  const invoke=(entry:string,args:string[],cwd=repo,extraEnv:NodeJS.ProcessEnv={})=>execAsync(NODE,[join(ROOT,entry),...args],{cwd,env:{...env,...extraEnv},timeout:options.cliTimeoutMs || 15000,maxBuffer:16*1024*1024});
-  const cli=(args:string[],cwd=repo,extraEnv:NodeJS.ProcessEnv={})=>invoke("src/cli/main.ts",args,cwd,extraEnv);
+  const execOptions=(cwd:string,extraEnv:NodeJS.ProcessEnv)=>({cwd,env:{...env,...extraEnv},timeout:options.cliTimeoutMs || 15000,maxBuffer:16*1024*1024});
+  const invoke=(entry:string,args:string[],cwd=repo,extraEnv:NodeJS.ProcessEnv={})=>execAsync(NODE,[join(ROOT,entry),...args],execOptions(cwd,extraEnv));
+  const cli=(args:string[],cwd=repo,extraEnv:NodeJS.ProcessEnv={})=>options.publicBin
+    ? execAsync(join(ROOT,"bin/loop"),args,execOptions(cwd,{...extraEnv,LOOP_NODE:NODE})) : invoke("src/cli/main.ts",args,cwd,extraEnv);
   const call=async(args:string[],cwd=repo,extraEnv:NodeJS.ProcessEnv={})=>{const r=await cli([...args,"--json"],cwd,extraEnv);return JSON.parse(r.stdout || "null");};
   const proc=(args:string[],extraEnv:NodeJS.ProcessEnv={})=>spawn(NODE,[join(ROOT,"src/cli/main.ts"),...args],{cwd:repo,env:{...env,...extraEnv},stdio:"ignore"});
   const advance=()=>{
