@@ -27,14 +27,14 @@ bin/loop 查询 --all --brief --json
 
 | 命令 | 作用 |
 |---|---|
-| `启动 <卡> [--派单编号 X] [--指令编号 Y]` | 保留 PA 同步回执；开工后后台准备。重复投递返回原执行号 |
+| `启动 <卡> [--派单编号 X] [--指令编号 Y] [--if-start JSON]` | 保留 PA 同步回执；开工后后台准备。可选[开工核对](#pa-指令受理核对)，重复投递返回原执行号 |
 | `开工 <卡…> [--依赖 后项=前项] [--话 原话]` | 同一批可传多个卡文件；依赖可重复，项用卡名、路径或从 1 开始的序号 |
 | `查询 [<卡或执行编号>\|--all] [--brief] [--json]` | 现算阶段、放行证据异常、规则命中、等待说明和恢复汇总 |
 | `tick [--all]` | 每卡补一步，后台工具接力；没有任务目录参数时扫运行目录 |
 | `交付 [--说明 文本\|--text-file 文件] [--截图 文件…]` | 开发工作区收货：范围检查后提交、登记；不在这个命令里跑复测评审 |
 | `提问 <原话>` | 开发登记疑问；窗口忙时显示「开发中·有疑问」，不通知等人，不写放行意图 |
-| `答复 <卡或执行编号> (--话 文本\|--text-file 文件)` | 本人原话；关闭疑问或解除本人中止 |
-| `续跑 <卡或执行编号> [--话 文本\|--text-file 文件]` | 轮数用完加一轮；带话答复；环境或收尾失败时立即重试；停止后可继续 |
+| `答复 <卡或执行编号> (--话 文本\|--text-file 文件) [--if-stop token]` | 本人原话；关闭疑问或解除本人中止。带条件时须用执行编号 |
+| `续跑 <卡或执行编号> [--话 文本\|--text-file 文件] [--if-stop token]` | 轮数用完加一轮；带话答复；环境或收尾失败时立即重试；停止后可继续。带条件时须用执行编号 |
 | `加轮 <执行编号> <轮数> [--话 原话]` | 按当前耗尽步骤加轮；已有必修不消失，仍须新交付 |
 | `停止\|放弃 <执行编号> [--话 原话]` | 停止保留工作区；放弃移除工作区，保留分支与证据 |
 | `准备\|开窗口\|复测\|评审 <执行编号> [--commit sha]` | 单步工具；复测、评审仅对登记的收货提交；不替本人增加轮数 |
@@ -47,6 +47,58 @@ bin/loop 查询 --all --brief --json
 | `帮助` | 打印命令表 |
 
 成功输出 JSON（`--json` 单行），拒绝/错误 stderr 为 `{error:{category,raw,result?}}`、退出码 1。支持 `--task 名` 核对任务名；有多个活动执行时指定执行号。`LOOP_TASKS_ROOT` 可换执行根目录；开发窗口用 `LOOP_TASK_DIR` 定位。开发入口不接收本人意图或执行附加工具。
+
+## PA 指令受理核对
+
+两个协议分别选用。不带新参数时保留原入口、批次依赖及授权规则；拒收或不支持新参数时，PA 不得去掉条件重发。条件不是授权，不能代替本人放权或复测、评审证据。
+
+### 按核准版本启动：`loop-start-guard/1`
+
+`bin/loop 启动 <card> --派单编号 <dispatchId> --指令编号 <instructionId> --if-start '<下面的 JSON（单个 argv 参数）>' --json`。仅用于单卡，不接收批次或 `--依赖`，两个编号必填。
+
+```json
+{
+  "protocol": "loop-start-guard/1",
+  "repo": "/abs/project",
+  "card": "/abs/project/card.json",
+  "cardHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "configHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "maxStep": "合入"
+}
+```
+
+- `repo`、`card` 是核准时的规范绝对路径（`realpath`）；卡参数传该 `card`。`repo` 是卡所在 Git 仓库根。哈希按**原始文件字节**取 SHA-256 小写十六进制（不重排 JSON，不改换行）。`cardHash` 取卡文件，`configHash` 取 `<repo>/.autoreview.json`；读该配置路径确实不存在（`ENOENT`）才传 JSON `null`，空文件不算缺省。示例哈希须替换为实际值。
+- `maxStep` 是自动步骤上限，顺序为 `测试`（只做开发、复测和评审）、`合入`、`部署`、`推送`。例如卡含 `部署` 而上限为 `合入`，整单拒收，不截短。上限不补卡未授权的步骤；只推送不部署的批准卡仍须在 `flow` 中省略 `部署`。
+- 受理对实际读取的同一份卡与项目配置字节核对并解析（包括 `deploy`）；测试命令、场景等卡字段随该执行固定。哈希不是仓库快照：不绑定 dev-loop 默认配置、Git 分支指针或卡引用的文件内容。Git 起点照旧在准备时选取；提示词、验收文件等按原检查证据规则核对。
+
+接受时退出 0，保留 `{executionId,taskDir,status,state,...}` 的同步回执，另有 `{dispatchId,instructionId,guard,accepted:true}`，`guard` 为核准 JSON 对象。`status.json` 和 `查询 --brief --json` 可用 `dispatchId`、`executionId`、`loop.start={instructionId,guard}` 查回登记。回执丢失可用原指令编号、派单编号、条件和原话重送，即使之后源文件移动也返回原执行；已用编号对应不同输入时不新开。
+
+拒收时退出 1，`error.category` 为 `开工条件拒收`，`error.result` 含 `{dispatchId,instructionId,guard,accepted:false,refused}`（无法解析的字段不回显）。`refused` 为 `invalid_guard`（协议或参数组合不符）、`target_mismatch`（项目或卡路径不符）、`card_changed`、`config_changed`、`step_exceeded`、`instruction_conflict` 或 `invalid_input`（卡/配置不可用等）。不写开工行、不启动对应执行；回执不返回项目配置正文。只有已再次核准的输入才能作为新授权请求。
+
+### 按原停顿续办：`loop-stop-guard/1`
+
+用 `bin/loop 查询 <executionId> --brief --json` 读取执行的 `loop.control={"protocol":"loop-stop-guard/1","token":"…"}`；同一条件也在 `status.json` 的 `loop.control`。只提交查询得到的原 token，不按题面、SHA 或心跳自行计算。
+
+```sh
+bin/loop 答复 "$executionId" --if-stop "$token" --text-file answer.txt --json
+bin/loop 续跑 "$executionId" --if-stop "$token" --json
+```
+
+`需求疑问`（含忙窗当前疑问）、`开发推不动`、Pi 本人中止接收 `答复`；`环境修不好`、`轮数用完`、本执行被 `停止` 接收 `续跑`。轮数用完的续跑仍是原来的加一轮，不是临时故障重试。无当前待处置事件、被前置卡停止、已放弃/释放、或有未闭合的部署恢复时不发布 `control`。旧账本无需迁移；没有本协议的旧投影不可据此发条件命令。
+
+在原命令的卡锁内核对。成功回执含 `{executionId,guard:token,accepted:true,status,...}`；保留原话，普通账本行附 `stopGuard`。同一事件的心跳以及给同一疑问补记「等本人」不换 token；即使新疑问文字相同，旧 token 也不能推进它。拒收退出 1，`error.category` 为 `停顿条件拒收`，`error.result` 为 `{executionId,guard:token,accepted:false,refused}`。`scene_changed` 表示执行不符、停顿已变或已被处理；token 仍匹配但不能做该动作时为 `action_not_allowed`；有效动作的话为空时为 `invalid_input`。拒收不写答复、续跑或加轮。缺少结构化回执（如锁或进程异常）不是确认受理；应重查，不得无条件代发。
+
+### 区分复测故障和下游恢复
+
+以 `查询` 返回的 `loop.retest` 和 `ledger.recovery.pendingDeploy` 为准，不从错误原文猜是否该续跑。`retest` 指最后收货版本已登记的最近一次复测结果（已合入优先显示合入绑定的结论）。`ref` 是实际工具的「开始」账本行号；有 E2E 时保留现有 `attempt`。`kind` 是账本故障层，`unit` 是普通检查结论，`result` 是综合结论，`evidence` 提供已有证据路径。工具活跃时还应看 `loop.phase`，前一条结果不代表正在运行的尝试。摘例：
+
+| 查询样本（节选） | 处置依据 |
+|---|---|
+| `ledger.waiting.reason="环境修不好"`，`loop.retest={"kind":"重试","ref":7,"result":null,"unit":null,"stale":false,"evidence":[]}` | 调用临时失败，没有普通检查结论；环境确认恢复后，只针对原停顿续跑 |
+| `loop.retest={"kind":"产品","ref":18,"result":"失败","unit":"失败","stale":false,"evidence":["…/test.log"]}` | 普通断言失败，按返修/轮数处置，不当成临时故障；即使综合结果是「环境未验证」，`unit:"失败"` 也不是普通检查通过 |
+| `loop.phase="部署中"`，`ledger.recovery.pendingDeploy={"commit":"…","ref":12,"evidenceDir":"…"}` | 下游已有未闭合部署尝试，即使复测通过也须等原恢复；回退或部署结论闭合后此字段为 `null`，不等于发布成功 |
+
+没有 `retest` 表示无对应复测记录；`result:null`（无检查结论）、`unit:null`（无普通检查记录，如旧账本）、`stale:true`（不匹配当前证据绑定）、`evidence:[]` 或文件不可读均不能当成通过。旧接口缺少 `pendingDeploy` 字段不等于确认没有待恢复记录。
 
 ## 开发卡
 

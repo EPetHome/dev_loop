@@ -32,12 +32,16 @@ export function copyLocal(t:Task,cwd=t.worktree) {
   }
   return files;
 }
-export function inputs(t:Task) {
+export function inputTexts(t:Task) {
   const prompt=readText(t.prompt), acceptance=t.acceptance ? readText(t.acceptance) : "";
-  const source=readJson<{tasks:{test?:string; e2e?:Scenario[]}[]}>(t.card).tasks.find(s=>(s as {name?:string}).name===t.name);
-  const test=source?.test ?? t.test, e2e=t.e2e && parseE2e(source?.e2e);
+  return {prompt,acceptance,promptHash:digest(prompt),acceptanceHash:digest(acceptance)};
+}
+export function inputs(t:Task) {
+  // 按核准卡开工的执行不采用开工后换入的测试命令或场景；旧入口仍按原规则刷新。
+  const source=t.startGuard ? undefined : readJson<{tasks:{name:string;test?:string; e2e?:Scenario[]}[]}>(t.card).tasks.find(s=>s.name===t.name);
+  const test=source?.test ?? t.test, e2e=t.startGuard ? t.e2e : t.e2e && parseE2e(source?.e2e);
   if (typeof test!=="string" || !test.trim()) throw new InputError("test 须为非空命令或「无：原因」");
-  return {prompt,acceptance,test,e2e,promptHash:digest(prompt),acceptanceHash:digest(acceptance),...(e2e ? {e2eHash:digest(JSON.stringify(e2e))} : {})};
+  return {...inputTexts(t),test,e2e,...(e2e ? {e2eHash:digest(JSON.stringify(e2e))} : {})};
 }
 export function binding(l:Ledger,sha:string) {
   const t=l.task,{config:c}=t,{prompt,acceptance,test,e2e,...hashes}=inputs(t), base=baseOf(l,sha), pinnedTree=tree(t.repo,sha);

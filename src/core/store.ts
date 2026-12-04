@@ -1,6 +1,7 @@
 import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, realpathSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { InputError, type Card, type Proof } from "./card.ts";
+import type { StartGuard } from "./start-guard.ts";
 import { inside, type Config } from "../infra/config.ts";
 import { appendJson, ledgerLines, readJson, ifPresent, iso, type span, withLock } from "../infra/files.ts";
 import { tree } from "../infra/git.ts";
@@ -22,7 +23,7 @@ export class LoopError extends Error {
 export type Task = Omit<Card["tasks"][number],"proofs"> & {
   proofs?: (Proof & {before:string})[]; executionId:string; dir:string; repo:string; card:string; cardHash:string; acceptance?:string;
   host:"pi"; limits:Config["limits"]; config:Config; base:string; baseCommit:string; branch:string; worktree:string;
-  createdAt:string; dispatchId:string|null; after:string[];
+  createdAt:string; dispatchId:string|null; after:string[]; startGuard?:StartGuard;
   commonKnowledgeHash?:string; projectKnowledgeHash?:string; knowledgeWarnings?:string[];
 } & Pick<Card,"profile"|"profileDefinition"|"extensions">;
 export interface Hashes { promptHash:string; acceptanceHash:string; e2eHash?:string }
@@ -41,7 +42,7 @@ export interface Outcome { result:string; kind?:Kind; text?:string; check?:Check
 export interface Entry extends Partial<Job>, Partial<Outcome> {
   type:string; n:number; at:string; ref?:number; owner?:Identity; todo?:string; wait?:Wait; rule?:number; status?:string;
   sent?:number[]; ending?:string; aborted?:boolean; context?:number; error?:string; level?:"复测"|"评审"|"部署"; count?:number;
-  task?:Task; batch?:string[]; deps?:string[]; limit?:number; instruction?:string; proof?:Hashes; boundTree?:string;
+  task?:Task; batch?:string[]; deps?:string[]; limit?:number; instruction?:string; stopGuard?:string; proof?:Hashes; boundTree?:string;
   channel?:"dev-hook"|"review-auto";
 }
 export const ledgerFile = (dir:string) => join(dir,"ledger.jsonl");

@@ -78,7 +78,7 @@ export function state(l:Ledger, evaluate=true) {
   const done=Boolean(merged || proofs?.verified
     || !t.after.length && proofs?.test?.check?.result==="没验证" && proofs.review?.check?.result==="通过" && !proofs.review.blocker)
     && t.after.every(step=>side(step)) && (!t.after.length || !!side("释放"));
-  return {t,rows,delivery,sha,key,b,proofs,merged,ready,wait,question,stop,window,windowEvent,windowLive,busy,settled,suspended,
+  return {t,rows,delivery,sha,key,b,proofs,merged,ready,wait,question,stop,window,windowEvent,windowLive,busy,settled,suspended,lastReceipt,
     todo,undelivered,sent,starts,running,queued,side,returned,allowance,done,last,complete,finishFrom,intents,results,notices};
 }
 export type CardState = ReturnType<typeof state>;

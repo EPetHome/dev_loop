@@ -6,6 +6,7 @@ import { allTasks, locate, locked, taskOf, hasLedger, LoopError, Ledger, type St
 import { InputError } from "../core/card.ts";
 import { online, state } from "../core/state.ts";
 import { publicStatus, publish } from "../core/view.ts";
+import { stopControl } from "../core/control.ts";
 import { signalProcess } from "../infra/exec.ts";
 import { startCards } from "./start.ts";
 import { worker } from "./worker.ts";
@@ -18,7 +19,8 @@ function options(args:string[]) {
   const command=args.shift() || "帮助", files:string[]=[], images:string[]=[], edges:string[]=[], values:Record<string,string>={}, flags=new Set<string>();
   const specs:Record<string,string[]>={
     "--话":["启动","开工","答复","续跑","加轮","停止","放弃","合入","提问"],"--text-file":["答复","续跑","交付"],"--说明":["交付"],
-    "--派单编号":["启动","开工"],"--指令编号":["启动","开工"],"--commit":Object.keys(tools),"--task":[command]
+    "--派单编号":["启动","开工"],"--指令编号":["启动","开工"],"--if-start":["启动"],"--if-stop":["答复","续跑"],
+    "--commit":Object.keys(tools),"--task":[command]
   };
   while (args.length) {
     const a=args.shift()!;
@@ -33,8 +35,11 @@ function options(args:string[]) {
       edges.push(args.shift()!);
       continue;
     }
-    if (specs[a]?.includes(command)) {const v=args.shift();if(v===undefined || v.startsWith("--"))throw new InputError(a+" 缺值");values[a]=v;}
-    else if (a.startsWith("-")) throw new InputError("未知选项："+a); else files.push(a);
+    if (specs[a]?.includes(command)) {
+      const v=args.shift(); if(v===undefined || v.startsWith("--"))throw new InputError(a+" 缺值");
+      if ((a==="--if-start" || a==="--if-stop") && Object.hasOwn(values,a)) throw new InputError(a+" 不能重复");
+      values[a]=v;
+    } else if (a.startsWith("-")) throw new InputError("未知选项："+a); else files.push(a);
   }
   const text=values["--text-file"]===undefined ? undefined : readText(resolve(values["--text-file"]));
   return {command,files,images,edges,values,flags,words:values["--话"] ?? text,
@@ -56,13 +61,19 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
   if (process.env.LOOP_ROLE && !["查询","交付","提问"].includes(args[0])) throw new InputError("开发窗口只可提问、交付、查询");
   if (args[0]==="_worker") return worker(args[1],{step:args[3] as Step},Number(args[2]));
   const o=options([...args]), {command,files,words,target}=o;
-  if (command==="启动" || command==="开工") return startCards(files,o.edges,words || "",o.values["--派单编号"],o.values["--指令编号"]);
+  if (command==="启动" || command==="开工") return startCards(files,o.edges,words || "",o.values["--派单编号"],o.values["--指令编号"],o.values["--if-start"]);
   if (files.length>(["对比","加轮"].includes(command)?2:1) || o.all && target) throw new InputError("参数过多或 --all 与执行编号同时指定");
   if (command==="查询") return {complete:true,executions:(o.all ? allTasks() : matching(target)).map(publicStatus)};
   if (command==="tick") return tick(target ? select(target,undefined,false) : o.all ? undefined : locate(process.cwd()));
   if (command==="安装定时" || command==="卸载定时") return timer(command==="安装定时");
   if (command==="交付") {if(target)throw new InputError("请在登记的工作区交付");return worker(select(),{step:"收货",note:o.note,images:o.images});}
-  const dir=select(command==="提问" ? undefined : target,o.values["--task"]);
+  const guard=o.values["--if-stop"], guarded=guard!==undefined;
+  const refuse=(refused:"scene_changed"|"action_not_allowed"|"invalid_input",message:string):never=>{
+    throw new LoopError("停顿条件拒收",message,{executionId:target ?? null,guard,accepted:false,refused});
+  };
+  const unguardedTarget=command==="提问" ? undefined : target;
+  const dir=guarded ? allTasks().find(d=>hasLedger(d) && taskOf(d).executionId===target) : select(unguardedTarget,o.values["--task"]);
+  if (!dir) return refuse("scene_changed","条件指向的执行不存在或不支持停顿核对");
   if (command==="证明") {
     if (target!==taskOf(dir).executionId)throw new InputError("证明须指定执行编号");
     const result=await prove(taskOf(dir));
@@ -75,9 +86,18 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
     if (command==="合入" && o.flags.has("--推送")) return {...result,push:await worker(dir,{step:"推送"})}; return result;
   }
   if (!["答复","续跑","加轮","停止","放弃","提问"].includes(command)) throw new InputError("未知命令："+command);
-  if (command==="提问" && !(words || target)?.trim() || command==="答复" && !words?.trim() || words!==undefined && !words.trim()) throw new InputError("话不能为空");
+  if (command==="提问" && !(words || target)?.trim() || command==="答复" && !words?.trim() || words!==undefined && !words.trim()) {
+    if (guarded) refuse("invalid_input","话不能为空");
+    throw new InputError("话不能为空");
+  }
   const abandon=command==="放弃", result=locked(dir,l=>{
-    const s=state(l), {executionId}=l.task;
+    const s=state(l), {executionId}=l.task, audit=guarded ? {stopGuard:guard} : {};
+    if (guarded) {
+      const scene=stopControl(l,s);
+      if (executionId!==target || (o.values["--task"]!==undefined && o.values["--task"]!==l.task.name) || scene?.control.token!==guard)
+        refuse("scene_changed","执行或当前停顿已变化");
+      if (scene?.action!==command) refuse("action_not_allowed","这个停顿不接收该动作");
+    }
     if (command==="停止" || command==="放弃") {
       l.add({type:"停",result:abandon ? "已放弃" : "已停止",text:words});
       const halt=s.starts.filter(j=>!online(j.step));
@@ -91,13 +111,13 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
       throw new InputError("答复只在有疑问、等本人或本人中止时接收");
     const add=command==="加轮" ? Number(files[1]) : s.wait?.wait==="轮数用完" ? 1 : 0;
     if (command==="加轮" && (!Number.isSafeInteger(add) || add<1 || s.wait?.wait!=="轮数用完")) throw new InputError("仅在轮数用完时指定正整数加轮");
-    if (add) l.add({type:"加轮",level:s.wait!.level,count:add,text:words || `${command} ${add}`});
+    if (add) l.add({type:"加轮",level:s.wait!.level,count:add,text:words || `${command} ${add}`,...audit});
     const resumeWindow=s.wait?.wait==="环境修不好" && s.wait.step==="开窗口" && s.settled?.ending==="error";
     const talk=resumeWindow || s.wait?.wait!=="环境修不好" && !!words || s.wait?.wait==="开发推不动" || s.wait?.wait==="需求疑问" || s.suspended;
     const intent={...(talk && {todo:words ? "本人答复："+words : "继续按当前待办；有疑问先提问。"}),...(resumeWindow && {step:"开窗口" as const})};
-    if (words) l.add({type:"答复",text:words,...intent});
-    if (!add && !words || command==="续跑" && s.stop) l.add({type:"续跑",text:words || "续跑",...(!words && intent)});
-    return {executionId,reused:false,running:s.windowLive,status:publish(l)};
+    if (words) l.add({type:"答复",text:words,...intent,...audit});
+    if (!add && !words || command==="续跑" && s.stop) l.add({type:"续跑",text:words || "续跑",...(!words && intent),...audit});
+    return {executionId,reused:false,running:s.windowLive,status:publish(l),...(guarded && {guard,accepted:true})};
   });
   wake(dir); if(abandon) await worker(dir,{step:"放弃"}).catch(()=>{}); return result;
 }

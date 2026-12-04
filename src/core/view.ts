@@ -3,7 +3,8 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { atomicWrite, readJson, jsonLines, writeJson, iso, maybe } from "../infra/files.ts";
 import { idleSleep } from "../infra/idle-sleep.ts";
-import { state, resets, windowCommands, type CardState } from "./state.ts";
+import { state, resets, windowCommands, pendingDeploy, type CardState } from "./state.ts";
+import { stopControl } from "./control.ts";
 import { Ledger, hasLedger, batchResult, type Entry, type Phase } from "./store.ts";
 import { binding, evidence } from "./inputs.ts";
 import { noE2eCommand, noTest } from "./card.ts";
@@ -56,8 +57,9 @@ export function report(l:Ledger,verbose=false) {
       : displayPhase==="开发中·有疑问" ? `${displayPhase}：${s.question?.text}`
       : s.done && s.merged?.value?.unverified ? `${phase}（接受未验证）`
       : working ? `正在${working.step}` : (s.todo.at(-1)?.todo || phase);
-  const tests=rows.filter(r=>r.type==="复测" && r.sha===delivery?.commit && r.check);
-  const test=(s.merged && tests.findLast(r=>r.key===s.key)) || tests.at(-1), c=test?.check;
+  const tests=rows.filter(r=>r.type==="复测" && delivery && r.sha===delivery.commit);
+  const test=(s.merged && tests.findLast(r=>r.check && r.key===s.key)) || tests.at(-1), c=test?.check;
+  const deploying=pendingDeploy(l), scene=stopControl(l,s,Boolean(deploying));
   const durations={developmentMs:0,testMs:0,reviewMs:0,inputMs:0,selfMs:0}, stops=rows.filter(r=>r.wait && r.type!=="疑问" || r.type==="停").slice(-50).map(r=>{
     const resolve=rows.find(e=>e.n>r.n && (resets.includes(e.type) || e.type==="停" || r.wait==="需求疑问" && e.type==="窗口原话"));
     durations.inputMs+=Math.max(0,(resolve ? Date.parse(resolve.at) : Date.now())-Date.parse(r.at));
@@ -80,6 +82,7 @@ export function report(l:Ledger,verbose=false) {
     refs:{prompt,acceptance:t.acceptance || null,card},error:null,evidence:[join(dir,"summary.md"),join(dir,"checks.jsonl")],
     actions:["查询","续跑","答复","停止","放弃"],warnings:warnings.length ? warnings : undefined,
     loop:{phase,wait:wait ? waitName(wait) : null,commit:delivery?.commit || null,
+      ...(scene && {control:scene.control}),...(t.startGuard && {start:{instructionId:l.open.instruction,guard:t.startGuard}}),
       delivery:delivery ? {commit:delivery.commit,tree:delivery.tree,note:delivery.note,at:delivery.at} : null,
       prepared:s.ready,ready:s.ready,released,abandoned:phase==="已放弃",reused:false,
       session:s.window?.owner ? {...s.window.owner,host:"pi",id:s.window.value?.id,file:s.window.file,
@@ -91,8 +94,9 @@ export function report(l:Ledger,verbose=false) {
       reviewRounds:rows.filter(r=>r.type==="评审" && r.check).length,previousReviewCommit:lastMust?.sha || null,previousMustFix:lastMust?.value?.items || [],
       pendingReturn:s.undelivered.map(r=>r.todo).join("\n\n") || null,answerCount:rows.filter(r=>r.type==="答复").length,
       facts:{name:t.name,startedAt:createdAt,stops,resumes:rows.filter(r=>["续跑","答复","加轮"].includes(r.type)).length},
-      ...(c && {retest:{commit:c.commit,result:c.result,attempt:c.attempt,missingScenarios:c.missingScenarios || [],canAccept:false,
-        stale:!s.merged && test?.key!==s.key,detail:c.detail,evidence:c.evidence}})}};
+      ...(test && {retest:{commit:test.sha,result:c?.result ?? null,unit:c?.unit ?? null,kind:test.kind ?? null,
+        attempt:c?.attempt,ref:test.ref ?? null,missingScenarios:c?.missingScenarios || [],canAccept:false,
+        stale:test.key!==s.key,detail:c?.detail ?? test.text,evidence:c?.evidence || []}})}};
   if (!verbose) return status;
   const audit=rows.filter(r=>r.type==="完成" || r.type==="合入" && (r.result==="成功" || !r.kind)).flatMap(r=>{
     const sha=r.sha || r.check?.commit || delivery?.commit, b=r.key ? {key:r.key,tree:r.boundTree || r.check?.tree || ""} : sha && maybe(()=>binding(l,sha));
@@ -102,7 +106,8 @@ export function report(l:Ledger,verbose=false) {
   return {...status,ledger:{
     decisions:rows.filter(r=>r.rule!==undefined).map(r=>({at:r.at,rule:r.rule,step:r.step,text:r.text})),
     retainedFiles:s.side("释放")?.value?.files || [],
-    waiting:wait ? {reason:wait.wait,detail:wait.text,options} : null,audit,recovery:recovery(rows)
+    waiting:wait ? {reason:wait.wait,detail:wait.text,options} : null,audit,recovery:{...recovery(rows),
+      pendingDeploy:deploying ? {commit:deploying.sha,ref:deploying.ref,evidenceDir:deploying.value?.evidenceDir} : null}
   }};
 }
 const recovery=(rows:Entry[])=>({retries:rows.filter(r=>r.retry && (r.type==="开始" || r.type==="发回")).length, receipts:rows.filter(r=>r.type==="提交").length,
