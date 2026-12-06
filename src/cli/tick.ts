@@ -1,7 +1,7 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
 import { join } from "node:path";
-import { alive, identity, signalProcess } from "../infra/exec.ts";
+import { alive, identity, signalProcess, type Identity } from "../infra/exec.ts";
 import { BusyError, errorText, maybe } from "../infra/files.ts";
 import { entrypoint, tasksRoot, wake } from "../infra/paths.ts";
 import { Ledger, allTasks, hasLedger, locked, type Entry, type Job, type Step } from "../core/store.ts";
@@ -146,6 +146,40 @@ export function decide(l:Ledger,now=Date.now()) {
   return finish();
 }
 function receiptArgs(rows:Entry[],result:Entry) {const s=rows.find(r=>r.n===result.ref);return {note:s?.note,images:s?.images};}
+function pauseCheck(owner:Identity|undefined,signal:"SIGSTOP"|"SIGCONT") {
+  if (!owner || owner.pid<2 || owner.pid===process.pid || !alive(owner)) return false;
+  try {return process.kill(owner.pid,signal);} catch(e) {
+    if ((e as NodeJS.ErrnoException).code!=="ESRCH") throw e;
+    return false;
+  }
+}
+function frozenChildren(owner:Identity) {
+  const deadline=performance.now()+1000;
+  for (;;) {
+    const table=execFileSync("ps",["-Ao","pid=,ppid=,pgid=,stat=,lstart="],{encoding:"utf8",timeout:1000}).split("\n").flatMap(line=>{
+      const m=/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+      return m ? [{pid:Number(m[1]),parent:Number(m[2]),group:Number(m[3]),status:m[4],startedAt:m[5].trim()}] : [];
+    });
+    const worker=table.find(p=>p.pid===owner.pid && p.startedAt===owner.startedAt);
+    if (worker?.status.startsWith("T")) return table.filter(p=>p.parent===worker.pid);
+    if (worker?.status.startsWith("Z") || !worker && !alive(owner)) return [];
+    if (performance.now()>=deadline) throw new Error(`无法确认旧检查进程已暂停：${owner.pid}`);
+  }
+}
+function cancelCheck(owner:Identity|undefined,children:Entry[]) {
+  const targets=new Map(children.flatMap(r=>r.owner ? [[r.owner.pid,{owner:r.owner,group:r.status!=="窗口"}] as const] : []));
+  // 持有登记锁时，先停住 worker，避免枚举之后还启动子进程，或先杀 worker 失去父子关系。
+  const paused=pauseCheck(owner,"SIGSTOP");
+  try {
+    if (paused) for (const child of frozenChildren(owner!))
+      targets.set(child.pid,{owner:child,group:child.group===child.pid}); // 只向有明确归属的独立组发组信号。
+    for (const target of targets.values()) signalProcess(target.owner,target.group);
+    signalProcess(owner);
+  } catch(e) {
+    if (paused) pauseCheck(owner,"SIGCONT"); // 回收未完成，不写作废，下一次 tick 可继续。
+    throw e;
+  }
+}
 export function tick(target?:string,root=tasksRoot(),now=Date.now(),env=process.env) {
   const decisions:unknown[]=[], errors:unknown[]=[];
   for (const dir of (target ? [target] : allTasks(root)).filter(hasLedger)) try {
@@ -157,8 +191,11 @@ export function tick(target?:string,root=tasksRoot(),now=Date.now(),env=process.
         if (!obsolete && alive(j.owner)) continue;
         const opened=j.step==="开窗口" && l.rows.some(r=>r.type==="窗口" && r.status==="开" && r.ref===j.n);
         const windowMerge=j.step==="合入" && j.intent;
-        if (obsolete) signalProcess(j.owner);
-        if (!opened && !windowMerge) for (const e of l.rows.filter(r=>r.type==="子进程" && r.ref===j.n)) signalProcess(e.owner,e.status!=="窗口");
+        if (!opened && !windowMerge) {
+          const children=l.rows.filter(r=>r.type==="子进程" && r.ref===j.n);
+          if (obsolete) cancelCheck(j.owner,children);
+          else for (const e of children) signalProcess(e.owner,e.status!=="窗口");
+        }
         const fallback=opened ? {result:"成功"} : {result:"失败",kind:"重试" as const,text:"工具进程已退出，未留下结论"};
         const outcome=obsolete ?? (windowMerge ? recoverWindowMerge(l,j) : fallback);
         l.add({type:j.step!,step:j.step,sha:j.sha,key:j.key,target:j.target,repair:j.repair,ref:j.n,intent:j.intent,...outcome},now);
