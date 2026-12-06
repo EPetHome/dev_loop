@@ -11,26 +11,6 @@ export function legacyResult(command: string, log: string, run?: ExecResult) {
     "输出最后 60 行：",...lines.slice(-60),"error/fail 行：",...lines.filter(s => /error|fail/i.test(s))].join("\n")};
 }
 const bytes = Buffer.byteLength;
-/** Identify a candidate assertion that the baseline check did not reproduce. */
-export function distinctAssertion(candidate: string, base: string) {
-  const missing = /^Could not find '([^'\r\n]+)'$/.exec(base.trimEnd().split(/\r?\n/).at(-1) ?? "");
-  const missingAfterPassing = missing && /^# fail 0\s*$/m.test(base) && !/^# fail [1-9]\d*\s*$/m.test(base);
-  const passed = new Map<string,boolean>();
-  for (const line of base.split(/\r?\n/)) {
-    const row=/^(ok|not ok) \d+ - (.+?)(\s+# (?:SKIP|TODO)\b.*)?$/i.exec(line);
-    if (row) passed.set(row[2],!passed.has(row[2]) && row[1]==="ok" && !row[3]);
-  }
-  for (const part of candidate.replaceAll("\r\n","\n").split(/^(?=(?:not )?ok \d+ - )/m)) {
-    const row=/^not ok \d+ - (.+)\n  ---\n/.exec(part), end=part.indexOf("\n  ...");
-    if (!row || end<0 || / # (?:TODO|SKIP)\b/i.test(row[1])) continue;
-    const diagnostic=part.slice(0,end);
-    if (!/^  code: ['"]ERR_ASSERTION['"]$/m.test(diagnostic)) continue;
-    if (passed.get(row[1]) || missingAfterPassing && !passed.has(row[1])) {
-      const reason=missingAfterPassing ? `起点缺少测试入口 ${missing[1]}` : "起点的同名测试通过";
-      return `候选断言失败（${reason}）。\n${clip(diagnostic,2048)}`;
-    }
-  }
-}
 export function clip(text: string, limit: number, tail = false): string {
   const b=Buffer.from(text); if (b.length<=limit) return text; let cut=tail ? b.length-limit+3 : limit-3;
   while ((b[cut] & 0xc0) === 0x80) cut += tail ? 1 : -1; // 不切断 UTF-8 字符

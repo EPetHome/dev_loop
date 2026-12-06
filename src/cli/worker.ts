@@ -5,7 +5,7 @@ import { state, success, batchReady, batchPresent, online, pendingDeploy } from 
 import { publish } from "../core/view.ts";
 import { binding, devRef, mergedBinding, requireGate } from "../core/inputs.ts";
 import { candidate, onBranch, receive } from "../core/receive.ts";
-import { check, prepare, triage } from "../core/checks.ts";
+import { check, prepare, triage, supersededCheck } from "../core/checks.ts";
 import { snapshot } from "../core/snapshot.ts";
 import { InputError } from "../core/card.ts";
 import { openWindow } from "../hosts/launch.ts";
@@ -25,6 +25,8 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
   let start:Entry|undefined, input:ReturnType<typeof binding>|undefined;
   let b:Pick<NonNullable<typeof input>,"key"|"hashes"|"tree">|undefined;
   const finish=(l:Ledger,j:Entry,o:Outcome) => {
+    const ended=l.rows.findLast(r=>r.ref===j.n && [j.step,"准备好","提交","部署已回退"].includes(r.type));
+    if (ended) return ended;
     const check=o.check && {...b?.hashes,promptHash:b?.hashes.promptHash || "",acceptanceHash:b?.hashes.acceptanceHash || "",
       ...o.check,tree:o.check.tree || tree(l.task.repo,o.check.commit)};
     const type=j.repair && !o.kind ? "部署已回退" : j.step==="准备" && !o.kind ? "准备好" : j.step!;
@@ -131,6 +133,8 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
       }
     };
     const record=(out:Outcome)=>locked(dir,current=>{
+      const obsolete=supersededCheck(j,current.delivery?.commit);
+      if (obsolete) return finish(current,j,obsolete);
       if (!online(j.step) && j.step!=="放弃" && state(current,false).stop) out={result:"已停止"};
       if (b && ["复测","评审"].includes(j.step!) && maybe(()=>binding(current,j.sha!).key)!==b.key)
         out={...out,result:"失败",kind:"重试",text:"检查期间输入变化",check:out.check && {...out.check,result:"失败"}};
