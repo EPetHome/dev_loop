@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "name": "G14-阶段验收派发与结果",
+  "nature": "开发",
+  "base": "dev",
+  "target": "dev",
+  "host": "pi",
+  "flow": ["开发评审", "测试"],
+  "tasks": [{
+    "name": "阶段验收派发与结果",
+    "prompt": "../../prompt/提示词-G14-阶段验收派发与结果.md",
+    "scope": {
+      "allow": [
+        "src/cli/**", "src/steps/**", "src/core/store.ts", "src/core/view.ts",
+        "src/infra/**", "config/defaults.json", "test/**", "README.md", "docs/参考-运行细节.md"
+      ]
+    },
+    "test": "PATH=/Users/Admin/.hermes/node/bin:$PATH node --test test/phase-acceptance.test.ts test/dependencies.test.ts"
+  }]
+}

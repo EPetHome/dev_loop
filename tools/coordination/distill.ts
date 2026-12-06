@@ -93,7 +93,7 @@ function queryModel(o:DistillInput, input:ReturnType<typeof context>, now:number
   let stdout:string;
   const instructions="repos" in input ? help.replaceAll("docs/knowledge/","<子仓相对路径>/docs/knowledge/") +
     "\n多仓变更的 path 必须以 repos[].repo 中的一个子仓相对路径开头；from 也必须带相同的子仓前缀，不可跨仓提升。每个 repos 条目只列本仓索引、主题和卡片；pending 中有 repo 的线索优先用于该仓，无明确归属的线索不要猜测归属。正文链接仍是仓内相对链接，不带伞根前缀。" : help;
-  try {stdout=execFileSync(cmd,args,{input:instructions+"\n本次预览日期（UTC）："+iso(now).slice(0,10)+"。\n\n"+json(input),encoding:"utf8",cwd:o.root,timeout:180_000,maxBuffer:2*1024*1024,stdio:["pipe","pipe","pipe"]});}
+  try {stdout=execFileSync(cmd,args,{input:instructions+"\n本次预览日期（UTC）："+iso(now).slice(0,10)+"。\n\n"+json(input),encoding:"utf8",cwd:o.root,timeout:900_000,maxBuffer:2*1024*1024,stdio:["pipe","pipe","pipe"]});}
   catch (e) {const r=e as {code?:unknown;status?:unknown}; throw new Error(`提炼模型调用失败（${r.code ?? r.status ?? "未完成"}），未写文件`);}
   const reply=stdout.trim().replace(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/,"$1");
   try {return object(JSON.parse(reply)).changes;}

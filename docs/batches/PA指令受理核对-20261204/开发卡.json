@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "name": "PA指令受理核对-20261204",
+  "nature": "开发",
+  "base": "dev",
+  "target": "dev",
+  "host": "pi",
+  "flow": ["开发评审", "测试", "合入"],
+  "tasks": [{
+    "name": "PA指令受理核对",
+    "prompt": "../../prompt/提示词-PA指令受理核对.md",
+    "scope": {"allow": ["src/cli/**", "src/core/**", "src/infra/**", "test/pa-guard.test.ts", "test/helpers.ts", "README.md"]},
+    "test": "PATH=/Users/Admin/.hermes/node/bin:$PATH node --test test/pa-guard.test.ts test/ledger-flow.test.ts test/dependencies.test.ts"
+  }]
+}

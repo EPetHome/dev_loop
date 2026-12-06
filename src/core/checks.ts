@@ -6,7 +6,7 @@ import { git, gitText, checkPin } from "../infra/git.ts";
 import { atomicWrite, digest, optionalJson, span, writeJson } from "../infra/files.ts";
 import { projectCommand, checkWorktree, checkAttempt, clearCheck, run } from "./run.ts";
 import { planE2e, e2eResult } from "./e2e.ts";
-import { clip, legacyResult, reviewTestSummary } from "./test-summary.ts";
+import { distinctAssertion, clip, legacyResult, reviewTestSummary } from "./test-summary.ts";
 import { snapshot, differences } from "./snapshot.ts";
 import { executeStaticReview, extensionMaterial, piReviewer, reviewKnowledgeMaterial, windowNoteMaterial } from "./review-call.ts";
 import { knowledgeWarnings, snapshotProject } from "./knowledge.ts";
@@ -35,11 +35,11 @@ export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promi
     const result=await projectCommand(t,"test",log,{
       deadline:label==="base" ? Date.now()+t.limits.测试.timeoutMin*60000 : deadline, planEnv:{LOOP_E2E_DIR:plan?.dir}
     });
-    verify(commit); return {data:plan ? e2eResult(plan,test,result) : legacyResult(test,log,result),timedOut:!!result?.killed,selected:plan?.plan.scenarios};
+    verify(commit); return {data:plan ? e2eResult(plan,test,result) : legacyResult(test,log,result),timedOut:!!result?.killed,selected:plan?.plan.scenarios,output:result?.output ?? ""};
   };
   const rec=(data:Pick<Check,"result"|"evidence"|"detail"|"attempt">)=>({...hashes,...span(start),commit:sha,tree,step:step!,...data});
   if (step==="复测") {
-    await setup(sha,"test"); const {data,timedOut,selected}=await testAt(sha,"test");
+    await setup(sha,"test"); const {data,timedOut,selected,output}=await testAt(sha,"test");
     // 超时后只可重跑一次；第二次已知不稳是产品问题。
     const previous=l.rows.findLast(r=>r.type==="复测" && r.sha===sha && r.key===key && (r.kind==="超时" || r.kind==="产品" || r.check?.result==="通过")),
       testId=digest(test);
@@ -51,6 +51,12 @@ export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promi
     if (data.result==="失败") {
       if (sha!==base) {
         await setup(base,"base"); const control=await testAt(base,"base",selected); data.evidence.push(...control.data.evidence);
+        const assertion = selected?.length && !control.timedOut && control.data.result==="失败"
+          ? distinctAssertion(output,control.output) : undefined;
+        if (assertion) {
+          data.unit="失败";
+          return product(assertion+"\n"+data.detail);
+        }
         if (control.data.result!=="通过") return {
           result:"失败",kind:"重试",text:"起点也失败：\n"+control.data.detail,
           check:rec({...data,result:"环境未验证",detail:data.detail+"\n起点也失败：\n"+control.data.detail})
