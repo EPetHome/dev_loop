@@ -2,6 +2,7 @@ import { mkdirSync, realpathSync, renameSync, mkdtempSync, rmSync } from "node:f
 import { basename, join, resolve } from "node:path";
 import { InputError, parseDevelopmentCard, readCardSource } from "../core/card.ts";
 import { inputTexts, devRef } from "../core/inputs.ts";
+import { saveInputs } from "../core/input-store.ts";
 import { knowledgeWarnings, readCommonKnowledge, snapshotCommon } from "../core/knowledge.ts";
 import { decodeStartGuard, withinStartLimit } from "../core/start-guard.ts";
 import { allTasks, hasLedger, Ledger, LoopError, locked, ledgerFile, type Task } from "../core/store.ts";
@@ -54,13 +55,14 @@ export function startCards(files:string[],edges:string[],words:string,dispatch?:
     const order:number[]=[]; while (order.length<drafts.length) {
       const next=deps.findIndex((d,i)=>!order.includes(i) && [...d].every(k=>order.includes(k))); if(next<0)throw new InputError("批次依赖成环"); order.push(next);
     }
-    const hash=digest(JSON.stringify(drafts.map((t,i)=>{
-      let h;
-      try { h=inputTexts(t); } catch(e) { if (guard) refuse("invalid_input",errorText(e)); throw e; }
-      return [t.card,t.cardHash,h.promptHash,h.acceptanceHash,[...deps[i]].sort(),...(guard ? [guard,dispatch,instruction] : [])];
-    })));
+    const texts=drafts.map(t=>{
+      try { return inputTexts(t); } catch(e) { if (guard) refuse("invalid_input",errorText(e)); throw e; }
+    });
+    const hash=digest(JSON.stringify(drafts.map((t,i)=>[
+      t.card,t.cardHash,texts[i].promptHash,texts[i].acceptanceHash,[...deps[i]].sort(),...(guard ? [guard,dispatch,instruction] : [])
+    ])));
     const ids=drafts.map((t,i)=>[ascii(basename(t.repo)),ascii(t.name),hash.slice(0,12),String(i+1)].join("-"));
-    return {drafts,deps,order,ids,common:readCommonKnowledge()};
+    return {drafts,deps,order,ids,texts,common:readCommonKnowledge()};
   };
   const legacyPlan=guard ? undefined : plan();
   let root=tasksRoot(); mkdirSync(root,{recursive:true,mode:0o700}); root=realpathSync(root);
@@ -85,13 +87,14 @@ export function startCards(files:string[],edges:string[],words:string,dispatch?:
         return {result:i.result,dir};
       }
     }
-    const {drafts,deps,order,ids,common}=legacyPlan ?? plan(), leader=order[0];
+    const {drafts,deps,order,ids,texts,common}=legacyPlan ?? plan(), leader=order[0];
     for (const i of [...order.slice(1),leader]) {
       const t=drafts[i], executionId=ids[i], dir=join(root,executionId); if(hasLedger(dir))continue;
       Object.assign(t,{executionId,dir,branch:"dev-loop/"+executionId,worktree:join(dir,"worktree")});
       const temp=mkdtempSync(join(root,".open-"));
       try {
         t.commonKnowledgeHash = snapshotCommon(temp,common);
+        if (t.config.lead) t.inputHashes = saveInputs(temp,texts[i]);
         atomicWrite(ledgerFile(temp),JSON.stringify({
           n:1,at:t.createdAt,type:"开工",task:t,text:words,todo:"按开发卡开发、验证并交付。",batch:order.map(i=>ids[i]),
           deps:[...deps[i]].map(i=>ids[i]),limit:drafts[leader].config.maxParallelCards,...(i===leader && {instruction})

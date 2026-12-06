@@ -107,6 +107,14 @@ export function fixture(t:{after(f:()=>any):any}, options:{test?:string;reviewer
     }
   };
 }
+export function fakeLead(f:ReturnType<typeof fixture>,script:string,config={}) {
+  const file=join(f.repo,"fake-lead.sh"), path=join(f.repo,".autoreview.json");
+  writeFixtureScript(file,"sh",`loop() { ${sq(NODE)} ${sq(join(ROOT,"src/cli/main.ts"))} "$@"; }\n${script}\n`);
+  write(path,JSON.stringify({...getJson(path),lead:{...config,cmd:"fake-lead.sh"}}));
+  // 组长与 reviewerCmd 一样从准备后的仓库检出运行。
+  f.git("add","fake-lead.sh",".autoreview.json"); f.git("commit","-m","fake lead fixture");
+  return file;
+}
 export function changedPromptRunner(f: ReturnType<typeof fixture>) {
   const root = join(f.base, "changed-review-runner");
   cpSync(join(ROOT, "src"), join(root, "src"), {recursive: true});

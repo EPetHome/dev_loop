@@ -10,6 +10,7 @@ import { candidate } from "../core/receive.ts";
 import { publish } from "../core/view.ts";
 import { newContext } from "../hosts/launch.ts";
 import { recoverWindowMerge } from "../steps/merge.ts";
+import { leadDue, leadWatchdog, recoverLead, stalled } from "../core/lead.ts";
 const circle="⓪①②③④⑤⑥⑦⑧";
 export function decide(l:Ledger,now=Date.now()) {
   const s=state(l), {rows,t,ready,wait,stop,settled,sha,key,proofs,complete,finishFrom,merged}=s;
@@ -171,6 +172,25 @@ export function tick(target?:string,root=tasksRoot(),now=Date.now(),env=process.
           } finally {closeSync(log);}
         } else if (row.type!=="调度" || l.last("调度")?.text!==row.text || l.last("调度")?.owner) {
           l.add(row,now); advance=row.type==="完成" || row.type.endsWith("意图") || row.type==="没部署";
+        }
+      }
+      if (l.task.config.lead) {
+        // ④⑤ 独立于程序道；丙卡只需让 decide 写事件并读取已受理的动作。
+        recoverLead(l,now);
+        const s=state(l), stall=stalled(l,now,s);
+        if (!leadWatchdog(l,now,s,stall)) {
+          if (stall==="停滞") l.add({type:"事件",event:"停滞",sha:s.sha,text:"没有工具、窗口活动或待送达事项"},now);
+          const events=leadDue(l,now,s);
+          if (events.length) {
+            const log=openSync(join(dir,"worker.log"),"a");
+            try {
+              const id=(l.rows.at(-1)?.n || 0)+1, p=spawn(process.execPath,[entrypoint,"_worker",dir,String(id),"组长"],{
+                env:{...env,LOOP_ROLE:undefined,LOOP_TASK_DIR:undefined},detached:true,stdio:["ignore",log,log]
+              });
+              p.on("error",console.error);p.unref();
+              l.add({type:"调度",step:"组长",events,owner:p.pid ? identity(p.pid) : undefined},now);
+            } finally {closeSync(log);}
+          }
         }
       }
       if (l.task.after.length && (l.open.batch?.length || 0)>1) {
