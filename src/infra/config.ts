@@ -33,17 +33,44 @@ export interface KnowledgeConfig {
   zombieZeroHitBatches: number; observeOnlyDays: number;
   distillModel: string; distillThinking: string; distillCmd: string;
 }
+export const roundLevels = ["复测","评审","部署"] as const;
+export type RoundLevel = typeof roundLevels[number];
+export interface LeadConfig {
+  model:string; thinking:string; cmd:string; timeoutMin:number; maxWakes:number; maxMinutes:number;
+  extraRounds:Record<RoundLevel,number>; retryDelaysMin:number[]; giveUpHours:number;
+}
+const leadDefaults:LeadConfig = {
+  model:"openai-codex/gpt-6.2-sol", thinking:"xhigh", cmd:"", timeoutMin:15, maxWakes:30, maxMinutes:120,
+  extraRounds:{复测:3,评审:4,部署:2}, retryDelaysMin:[1,5,15,60], giveUpHours:12
+};
 export interface Config {
   developerModel:string; developerThinking:string; reviewerModel:string; reviewerThinking:string; triageModel:string; triageThinking:string;
   retry:{times:number; delaysMin:number[]}; cardRetryBudget:number; maxParallelCards:number; newSessionAtContext:number; tickIntervalSec:number;
   notifyAutoSummary:boolean; limits:Limits; reviewerCmd:string; localFiles:string[]; setup:string; proofTestDirs?:string[];
   windowStartupSec:number; inboxIntervalMs:number; snapshotTimeoutMin:number; pushTimeoutSec:number; pushVerifyTimeoutSec:number;
-  deploy?:DeployConfig; snapshot?:string; knowledge:KnowledgeConfig;
+  deploy?:DeployConfig; snapshot?:string; knowledge:KnowledgeConfig; lead?:LeadConfig;
 }
 export const safeRelative = (path: unknown): path is string => typeof path === "string" && !!path && !isAbsolute(path) &&
   !path.split(/[\\/]/).some(p => p === ".." || p === ".git") && !/[\0\r\n]/.test(path);
 export const pathPatterns = (v: unknown): v is string[] => Array.isArray(v) && v.every(p => safeRelative(p) && p !== ".");
 export const inside = (root: string, file: string) => { const r = relative(root, file); return r !== ".." && !r.startsWith("../") && !isAbsolute(r); };
+function mergeLead(base:LeadConfig|undefined, override:unknown):LeadConfig|undefined {
+  if (base===undefined && override===undefined) return;
+  if (override!==undefined && (!isObject(override) || Object.keys(override as object).some(k=>!Object.hasOwn(leadDefaults,k))))
+    throw new Error("lead 须为对象且只含已知配置键");
+  const raw=override as Partial<LeadConfig>|undefined, extra=raw?.extraRounds;
+  if (extra!==undefined && (!isObject(extra) || Object.keys(extra).some(k=>!Object.hasOwn(leadDefaults.extraRounds,k))))
+    throw new Error("lead.extraRounds 仅接收复测、评审和部署额度");
+  const cfg={...leadDefaults,...base,...raw,extraRounds:{...leadDefaults.extraRounds,...base?.extraRounds,...extra}};
+  for (const k of ["model","thinking"] as const)
+    if (typeof cfg[k]!=="string" || !cfg[k].trim() || /[\0\r\n]/.test(cfg[k])) throw new Error(`lead.${k} 须为非空单行字符串`);
+  if (cfg.cmd!=="" && !safeRelative(cfg.cmd)) throw new Error("lead.cmd 须为仓库相对可执行文件路径");
+  const positive=(n:number)=>Number.isFinite(n) && n>0;
+  if (![cfg.timeoutMin,cfg.maxMinutes,cfg.giveUpHours].every(positive) || cfg.timeoutMin*60000>=2**31 || !Number.isSafeInteger(cfg.maxWakes) || cfg.maxWakes<1 ||
+      Object.values(cfg.extraRounds).some(n=>!Number.isSafeInteger(n) || n<0) || !Array.isArray(cfg.retryDelaysMin) || !cfg.retryDelaysMin.length || !cfg.retryDelaysMin.every(positive))
+    throw new Error("lead 的时限、叫醒次数、加轮额度或退避配置不合法");
+  return cfg;
+}
 function mergeKnowledge(base: KnowledgeConfig, override: unknown): KnowledgeConfig {
   if (override !== undefined && (!isObject(override) || Object.keys(override as object).some(k => !Object.hasOwn(base,k))))
     throw new Error("knowledge 须为对象且只含已知配置键");
@@ -66,6 +93,7 @@ export function loadConfig(repo: string, proofs = false, limits?: Partial<Limits
   const raw = projectConfig(source) ?? {}, base = defaults(); if (!isObject(raw)) throw new Error(".autoreview.json 须为对象");
   const cfg = {...base,...Object.fromEntries(Object.entries(raw).filter(([k])=>Object.hasOwn(base,k))),proofTestDirs:proofs ? raw.proofTestDirs : undefined};
   cfg.knowledge = mergeKnowledge(base.knowledge,raw.knowledge);
+  const lead = mergeLead(base.lead,raw.lead); if (lead) cfg.lead=lead;
   cfg.retry = {...base.retry,...raw.retry}; const integer = (n: number, min: number) => Number.isSafeInteger(n) && n >= min;
   for (const key of ["developerModel","developerThinking","reviewerModel","reviewerThinking","triageModel","triageThinking","reviewerCmd","setup"] as const)
     if (typeof cfg[key] !== "string" || cfg[key].includes("\0")) throw new Error(key+" 须为字符串");

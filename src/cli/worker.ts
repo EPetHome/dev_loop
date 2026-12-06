@@ -18,6 +18,8 @@ import { errorText, lock, maybe, span } from "../infra/files.ts";
 import { wake } from "../infra/paths.ts";
 import { projectFile } from "../infra/project.ts";
 import { clearCheck } from "../core/run.ts";
+import { callLead, leadOutcome, startLead } from "../core/lead.ts";
+import { saveInputs } from "../core/input-store.ts";
 const finishes=["合入","部署","推送","释放","退回"], checkedSteps=["复测","评审",...finishes];
 export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:number,accept?:string) {
   let start:Entry|undefined, input:ReturnType<typeof binding>|undefined;
@@ -30,6 +32,12 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
   };
   try {
     const claim=locked(dir,l=>{
+      if (job.step==="组长") {
+        const s=state(l,false), scheduled=s.leadQueued;
+        if (!l.task.config.lead || !request || scheduled?.n!==request || scheduled.owner?.pid!==process.pid || s.stop || s.suspended)
+          return {skipped:true};
+        start=startLead(l,scheduled); publish(l); return {ledger:l};
+      }
       const s=state(l), {t}=s, scheduled=request && s.queued?.n===request && s.queued.owner?.pid===process.pid ? s.queued : undefined;
       if (request && !scheduled) return {skipped:true};
       const j=scheduled || job, step=job.step, repair=j.repair, intent=scheduled?.intent;
@@ -70,6 +78,7 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
       if (step==="评审" && s.returned("评审").length>=s.allowance("评审") || step==="复测" && s.returned("复测").length>=s.allowance("复测"))
         throw new InputError("轮数用完，须本人加轮");
       if (step==="释放" && t.after.some(k=>!s.side(k))) throw new InputError("尚未完成卡上约定的收尾");
+      if (t.config.lead && input && (step==="复测" || step==="评审")) saveInputs(l.dir,input);
       const {note,images,retry,file,auto,target}=j, devBefore=step==="合入" && !isAncestor(t.repo,sha,devRef) ? commitOf(t.repo,devRef) : undefined;
       start=l.add({type:"开始",step,sha,key,source:request,retry,note,images,file,auto,target,owner:identity(),devBefore,repair,intent});
       if (step==="收货") {
@@ -86,6 +95,13 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
       publish(l); return {ledger:l};
     }); if (!claim.ledger) return claim.cached;
     const l=claim.ledger,j=start!,t=l.task; process.env.LOOP_JOB=String(j.n);
+    if (j.step==="组长") {
+      const called=await callLead(l,j);
+      return locked(dir,current=>{
+        const row=current.rows.find(r=>r.type==="组长" && r.ref===j.n) || finish(current,j,leadOutcome(current,j,called));
+        return {...row.value,result:row.result};
+      });
+    }
     const run=async (lockFd?:number):Promise<Outcome>=>{
       switch (j.step) {
         case "准备":return prepare(l,j); case "开窗口":return openWindow(l,j); case "复测":case "评审":return check(l,j,input!);

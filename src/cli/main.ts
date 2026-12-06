@@ -4,9 +4,10 @@ import { APP_ROOT, entrypoint, wake } from "../infra/paths.ts";
 import { errorText, readText } from "../infra/files.ts";
 import { allTasks, locate, locked, taskOf, hasLedger, LoopError, Ledger, type Step } from "../core/store.ts";
 import { InputError } from "../core/card.ts";
-import { online, state } from "../core/state.ts";
+import { online, pendingStarts, state } from "../core/state.ts";
 import { publicStatus, publish } from "../core/view.ts";
 import { stopControl } from "../core/control.ts";
+import { leadAction } from "../core/lead.ts";
 import { signalProcess } from "../infra/exec.ts";
 import { startCards } from "./start.ts";
 import { worker } from "./worker.ts";
@@ -58,7 +59,18 @@ function select(target?:string,task?:string,newOnly=true) {
 }
 export async function main(args=process.argv.slice(2)):Promise<unknown> {
   if ([undefined,"帮助","help","--help","-h"].includes(args[0])) return help();
-  if (process.env.LOOP_ROLE && !["查询","交付","提问"].includes(args[0])) throw new InputError("开发窗口只可提问、交付、查询");
+  const role=process.env.LOOP_ROLE;
+  if (args[0]==="组长" && (!role || role==="组长")) {
+    const [,action,flag,raw]=args, dir=locate(process.cwd());
+    if (!dir || !hasLedger(dir)) throw new InputError("叫醒已结束");
+    if (args.length!==4 || flag!=="--json") throw new InputError("用法：组长 <动作> --json <参数>");
+    let params:unknown; try {params=JSON.parse(raw);} catch {throw new InputError("组长参数不是合法 JSON");}
+    const result=leadAction(dir,Number(process.env.LOOP_LEAD_WAKE),action,params);
+    if (!result.accepted) throw new LoopError("组长拒绝",result.message,result);
+    return result;
+  }
+  if (role==="组长") throw new InputError("组长只可调用组长动作");
+  if (role && !["查询","交付","提问"].includes(args[0])) throw new InputError("开发窗口只可提问、交付、查询");
   if (args[0]==="_worker") return worker(args[1],{step:args[3] as Step},Number(args[2]));
   const o=options([...args]), {command,files,words,target}=o;
   if (command==="启动" || command==="开工") return startCards(files,o.edges,words || "",o.values["--派单编号"],o.values["--指令编号"],o.values["--if-start"]);
@@ -100,9 +112,10 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
     }
     if (command==="停止" || command==="放弃") {
       l.add({type:"停",result:abandon ? "已放弃" : "已停止",text:words});
-      const halt=s.starts.filter(j=>!online(j.step));
+      const halt=pendingStarts(l).filter(j=>!online(j.step));
       for (const p of l.rows.filter(r=>r.type==="子进程" && halt.some(j=>r.ref===j.n))) signalProcess(p.owner,p.status!=="窗口");
       halt.forEach(j=>signalProcess(j.owner)); if(!s.queued?.repair) signalProcess(s.queued?.owner);
+      signalProcess(s.leadQueued?.owner);
       signalProcess(s.window?.owner); return publish(l);
     }
     if (s.stop?.result==="已放弃" || s.side("释放")?.value?.released) throw new InputError("工作区已释放或放弃");
