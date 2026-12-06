@@ -7,6 +7,7 @@ import { entrypoint, tasksRoot, wake } from "../infra/paths.ts";
 import { Ledger, allTasks, hasLedger, locked, type Entry, type Job, type Step } from "../core/store.ts";
 import { state, success, returnedMessage, resets, batchReady, batchPresent, pendingDeploy, waiting, windowSuspended, windowStep } from "../core/state.ts";
 import { candidate } from "../core/receive.ts";
+import { supersededCheck } from "../core/checks.ts";
 import { publish } from "../core/view.ts";
 import { newContext } from "../hosts/launch.ts";
 import { recoverWindowMerge } from "../steps/merge.ts";
@@ -150,13 +151,17 @@ export function tick(target?:string,root=tasksRoot(),now=Date.now(),env=process.
   for (const dir of (target ? [target] : allTasks(root)).filter(hasLedger)) try {
     const followUp=locked(dir,l=>{
       let advance=false;
-      for (const dead of state(l,false).starts.filter(r=>!alive(r.owner))) {
-        const opened=dead.step==="开窗口" && l.rows.some(r=>r.type==="窗口" && r.status==="开" && r.ref===dead.n);
-        const windowMerge=dead.step==="合入" && dead.intent;
-        if (!opened && !windowMerge) for (const e of l.rows.filter(r=>r.type==="子进程" && r.ref===dead.n)) signalProcess(e.owner,e.status!=="窗口");
+      const latest=l.delivery?.commit;
+      for (const j of state(l,false).starts) {
+        const obsolete=supersededCheck(j,latest);
+        if (!obsolete && alive(j.owner)) continue;
+        const opened=j.step==="开窗口" && l.rows.some(r=>r.type==="窗口" && r.status==="开" && r.ref===j.n);
+        const windowMerge=j.step==="合入" && j.intent;
+        if (obsolete) signalProcess(j.owner);
+        if (!opened && !windowMerge) for (const e of l.rows.filter(r=>r.type==="子进程" && r.ref===j.n)) signalProcess(e.owner,e.status!=="窗口");
         const fallback=opened ? {result:"成功"} : {result:"失败",kind:"重试" as const,text:"工具进程已退出，未留下结论"};
-        const outcome=windowMerge ? recoverWindowMerge(l,dead) : fallback;
-        l.add({type:dead.step!,step:dead.step,sha:dead.sha,key:dead.key,target:dead.target,repair:dead.repair,ref:dead.n,intent:dead.intent,...outcome},now);
+        const outcome=obsolete ?? (windowMerge ? recoverWindowMerge(l,j) : fallback);
+        l.add({type:j.step!,step:j.step,sha:j.sha,key:j.key,target:j.target,repair:j.repair,ref:j.n,intent:j.intent,...outcome},now);
       }
       const decision=decide(l,now); if (decision) {
         const {job,...row}=decision;

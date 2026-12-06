@@ -40,10 +40,14 @@ export function parseRuleReceipt(output: string, knownIds?: ReadonlySet<string>)
   }
   return {raw,citations,gap:gap === "无" ? undefined : gap,anomalies};
 }
-export function acceptedObjections(output: string) {
+function priorFixStatus(output: string) {
   const body = sections(proseLines(splitReceipt(output).body).join("\n")).上轮必修复查 || "";
-  return new Set([...body.matchAll(/^[ \t]*(?:[-*][ \t]+)?第\s*(\d+)\s*条\s*[:：]\s*接受异议(?=[ \t]*$|[ \t]*[—–：:。])/gm)].map(m=>Number(m[1])));
+  const unfixed = new Set<number>(), accepted = new Set<number>();
+  for (const [,n,status] of body.matchAll(/^[ \t]*(?:[-*][ \t]+)?第\s*(\d+)\s*条\s*[:：]\s*(未修|接受异议)(?=[ \t]*$|[ \t]*[—–：:。])/gm))
+    (status==="未修" ? unfixed : accepted).add(Number(n));
+  return {unfixed,accepted};
 }
+export const acceptedObjections = (output:string) => priorFixStatus(output).accepted;
 
 function readReview(output:string) {
   const parts=sections(splitReceipt(output).body), titles=Object.keys(parts).filter(k=>/^结论\s*[:：]/.test(k)), body=parts.必修;
@@ -69,9 +73,10 @@ function classify({items,...review}:NonNullable<ReturnType<typeof readReview>>,r
   return {...review,mustFix,itemNumbers,minor:minor.filter(Boolean).join("\n\n")};
 }
 
-const ruleObservations = (output:string,knownIds?:ReadonlySet<string>) => ({
-  ruleReceipt:parseRuleReceipt(output,knownIds),acceptedObjections:[...acceptedObjections(output)]
-});
+const ruleObservations = (output:string,knownIds?:ReadonlySet<string>) => {
+  const {unfixed,accepted}=priorFixStatus(output);
+  return {ruleReceipt:parseRuleReceipt(output,knownIds),acceptedObjections:[...accepted],unfixed:[...unfixed]};
+};
 export function originalReview(output:string,round=1,reformatted?:string,knownIds?:ReadonlySet<string>) {
   const parsed=readReview(output);
   return parsed && {...classify(parsed,round,reformatted),...ruleObservations(output,knownIds)};

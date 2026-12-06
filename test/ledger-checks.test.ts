@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { changedPromptRunner, fixture, until, write, sq, PASS, MUST, ROOT, NODE, getJson, writeFixtureScript } from "./helpers.ts";
 import { Ledger, locked, checksOf, PHASES } from "../src/core/store.ts";
@@ -54,7 +54,7 @@ const append=fs.appendFileSync;fs.appendFileSync=(path,bytes,...opts)=>{if(path.
   await f.call(["停止",x.executionId]);assert.equal(new Ledger(dir).last("停")?.n,5);
 });
 
-test("T3/T4/T6 · 检查期间十次并发叫醒只启动一份；闲窗不分诊；迟到旧评审不扣轮",async t=>{
+test("T3/T4/T6 · 检查期间十次并发叫醒只启动一份；闲窗不分诊；迟到旧评审作废不扣轮",async t=>{
   const f=fixture(t,{test:'touch "$LOOP_TASK_DIR/test-running"; while [ ! -e "$LOOP_TASK_DIR/test-go" ]; do sleep .03; done',reviewer:`touch "$LOOP_TASK_DIR/review-running"; while [ ! -e "$LOOP_TASK_DIR/review-go" ]; do sleep .03; done\nif [ "$LOOP_JOB" = "$(cat "$LOOP_TASK_DIR/old-review")" ]; then printf %s ${sq(MUST)}; else printf %s ${sq(PASS)}; fi`});
   const {taskDir:dir}=await f.call(["启动",f.card]);let l=await f.pump(dir,l=>state(l).busy), pid=state(l).window!.owner!.pid;
   change(l,"第一版");const {commit:first}=await receiver(f,dir);
@@ -69,7 +69,9 @@ test("T3/T4/T6 · 检查期间十次并发叫醒只启动一份；闲窗不分�
   put(join(dir,"window-control.jsonl"),{pid,type:"turn"});await until(dir,()=>state(new Ledger(dir)).busy,Boolean);
   change(l,"第二版");const {commit:latest}=await receiver(f,dir);put(join(dir,"window-control.jsonl"),{pid,type:"settle"});
   thaw(dir,"review-go");l=await f.pump(dir,complete);
-  assert.deepEqual(l.rows.filter(r=>r.type==="评审" && r.check).map(r=>[r.sha,r.result]),[[first,"必修"],[latest,"通过"]]);
+  const reviews=l.rows.filter(r=>r.type==="评审");
+  assert.deepEqual(reviews.map(r=>[r.sha,r.result]),[[first,"作废"],[latest,"通过"]]);
+  assert.equal(reviews[0].ref,active.n);assert.equal(reviews[0].check,undefined);assert.equal(reviews[0].kind,undefined);
   assert.equal(state(l).returned("评审").length,0);assert.equal(l.rows.filter(r=>r.type==="复测").length,2);assert.equal(text(inbox),before);
 });
 
@@ -89,12 +91,20 @@ test("T7 / N6 A3 · 未合入的同 SHA 改 test、localFiles 或评审提示词
   }
 });
 
-test("T9 · 同一命令在起点也失败算环境；起点通过算产品",async t=>{
+test("T7 / G1 · 复测失败直接发回，账本和日志不跑起点",async t=>{
   for(const same of [true,false]) {
-    const f=fixture(t,{test:same?"echo environment >&2; exit 1":"grep -q '^good' src/app.txt"}),x=await f.prepare();change(new Ledger(x.dir),"bad");await receiver(f,x.dir);
-    const l=await f.pump(x.dir,l=>same ? !!state(l).wait : state(l).returned("复测").length===1);
-    assert.equal(state(l).returned("复测").length,same?0:1);assert.equal(state(l).wait?.wait,same?"环境修不好":undefined);
-    const retest=l.last("复测")!;assert(retest.check!.evidence.some(f=>f.endsWith("-base.log")));assert.equal(retest.check!.result,same?"环境未验证":"失败");
+    const fail="echo 'Error: 复测失败原文' >&2; exit 1";
+    const f=fixture(t,{test:same ? fail : `grep -q '^good' src/app.txt || { ${fail}; }`}),x=await f.prepare();
+    change(new Ledger(x.dir),"bad");const {commit}=await receiver(f,x.dir);
+    const l=await f.pump(x.dir,l=>!!state(l).wait || !!l.last("发回")), retest=l.last("复测")!;
+    assert.equal(state(l).returned("复测").length,1);assert.equal(state(l).wait,undefined);
+    assert.equal(retest.kind,"产品");assert.equal(retest.check?.result,"失败");assert.equal(l.last("发回")?.ref,retest.n);
+    assert.match(l.last("发回")!.todo!,/Error: 复测失败原文/);
+    assert.deepEqual(l.rows.filter(r=>r.step==="复测" && ["开始","复测"].includes(r.type)).map(r=>r.sha),[commit,commit]);
+    const log=`test-${commit}-${retest.ref}-test.log`;
+    assert.deepEqual(readdirSync(x.dir).filter(name=>name.startsWith("test-") && name.endsWith(".log")),[log]);
+    assert.deepEqual(retest.check?.evidence,[join(x.dir,log)]);
+    assert.equal(l.last("评审"),undefined);
   }
 });
 

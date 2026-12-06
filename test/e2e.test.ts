@@ -1,10 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { fixture, ROOT, write, deliver, settle, getJson } from "./helpers.ts";
 import { e2eResult, planE2e } from "../src/core/e2e.ts";
-import { distinctAssertion } from "../src/core/test-summary.ts";
 import { gitText } from "../src/infra/git.ts";
 import { binding } from "../src/core/inputs.ts";
 import { Ledger } from "../src/core/store.ts";
@@ -36,34 +35,29 @@ test("E2E · 退出 75 与绑定的外部探测一致才是环境缺项；不造
   const done=await f.pump(x.dir,c=>!!c.last("完成"));assert.equal(done.last("评审")!.sha,commit);
 });
 
-test("候选普通断言失败而起点缺少新增场景文件，原失败发回开发",async t=>{
+test("E2E · 交付版普通断言失败直接发回，只留交付版日志",async t=>{
   const f=fixture(t,{card:{tasks:[{name:"task",prompt:"prompt.md",scope:["src/**"],
     test:"unset NODE_TEST_CONTEXT; node --test --test-reporter=tap src/unit.cjs && node --test src/S6.mjs",e2e:[{id:"S6",checks:["完成"]}]}]}});
   write(join(f.repo,"src/unit.cjs"),`require("node:test")("原任务回复",()=>require("node:assert/strict").equal(require("node:fs").readFileSync("src/app.txt","utf8").trim(),"good"));`);
   f.git("add","src/unit.cjs"); f.git("commit","-m","baseline unit");
-  const x=await f.prepare(); write(join(x.worktree,"src/app.txt"),"bad"); write(join(x.worktree,"src/S6.mjs"),"export {};"); deliver(x.dir);
-  const l=await f.pump(x.dir,l=>!!state(l).wait || !!l.last("发回")), retest=l.last("复测")!;
-  const logs=retest.check!.evidence.filter(path=>path.endsWith("/test.log"));
-  assert.equal(retest.kind,"产品",logs.map(path=>readFileSync(path,"utf8")).join("\n")); assert.equal(retest.check!.unit,"失败"); assert.equal(state(l).returned("复测").length,1);
-  assert.match(retest.check!.detail,/原任务回复/); assert.match(retest.check!.detail,/ERR_ASSERTION/); assert.match(retest.check!.detail,/src\/S6\.mjs/);
-  assert.equal(logs.length,2);
+  const x=await f.prepare(); write(join(x.worktree,"src/app.txt"),"bad"); write(join(x.worktree,"src/S6.mjs"),"export {};"); const {commit}=deliver(x.dir);
+  const l=await f.pump(x.dir,l=>!!state(l).wait || !!l.last("发回")), retest=l.last("复测")!, c=retest.check!;
+  assert.equal(retest.kind,"产品"); assert.equal(c.result,"失败"); assert.equal(state(l).returned("复测").length,1);
+  assert.deepEqual(readdirSync(join(x.dir,"e2e")),[c.attempt]);
+  const logs=c.evidence.filter(path=>path.endsWith("/test.log")); assert.equal(logs.length,1);
+  assert.match(readFileSync(logs[0],"utf8"),/原任务回复[\s\S]*ERR_ASSERTION/);
+  assert.equal(getJson(c.evidence[1]).commit,commit);
 });
 
-test("起点也有别的失败时只归因可区分的断言",()=>{
-  const failure="not ok 1 - A6 watchdog\n  ---\n  code: 'ERR_ASSERTION'\n  ...\n";
-  const other="not ok 2 - A5 notice\n# fail 1\n";
-  assert.match(distinctAssertion(failure,"ok 17 - A6 watchdog\n"+other) ?? "",/同名测试通过/);
-  for(const base of [failure+other, "ok 1 - A6 watchdog # SKIP\n"+other, other])
-    assert.equal(distinctAssertion(failure,base),undefined);
-});
-
-test("R2-6 · 起点对照沿用交付版场景计划，路径限定的共同失败不扣轮",async t=>{
+test("E2E · 路径限定的场景失败直接发回，不跑起点对照",async t=>{
   const f=project(t,[{id:"S4",paths:["src/app.txt"],checks:[{id:"同一任务完成通知",expected:1}]}]),x=await f.prepare();
   write(join(x.worktree,"src/app.txt"),"new\n");const {commit}=deliver(x.dir);write(join(x.dir,"mode"),"only-stop");
-  const l=await f.pump(x.dir,l=>!!state(l).wait || !!l.last("发回")), c=l.last("复测")!.check!;
-  const plans=c.evidence.filter(p=>p.endsWith("/plan.json")).map(p=>getJson(p));assert.equal(plans.length,2);
-  assert.deepEqual(plans.map(p=>p.commit),[commit,x.baseCommit]);assert.deepEqual(plans[0].scenarios,plans[1].scenarios);assert.equal(plans[1].scenarios[0].id,"S4");
-  assert.equal(c.result,"环境未验证");assert.equal(state(l).wait?.wait,"环境修不好");assert.equal(state(l).returned("复测").length,0);
+  const l=await f.pump(x.dir,l=>!!state(l).wait || !!l.last("发回")), retest=l.last("复测")!, c=retest.check!;
+  assert.deepEqual(readdirSync(join(x.dir,"e2e")),[c.attempt]);
+  const plans=c.evidence.filter(p=>p.endsWith("/plan.json")).map(p=>getJson(p));assert.equal(plans.length,1);
+  assert.equal(plans[0].commit,commit);assert.deepEqual(plans[0].scenarios.map((s:Scenario)=>s.id),["S4"]);
+  assert.match(c.detail!,/预期：1；实得：0/);
+  assert.equal(c.result,"失败");assert.equal(retest.kind,"产品");assert.equal(state(l).returned("复测").length,1);
 });
 
 test("E2E · 不完整、串编号、篡改计划、证据越界和实得不符都不能计通过",async t=>{

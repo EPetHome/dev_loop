@@ -6,7 +6,7 @@ import { git, gitText, checkPin } from "../infra/git.ts";
 import { atomicWrite, digest, optionalJson, span, writeJson } from "../infra/files.ts";
 import { projectCommand, checkWorktree, checkAttempt, clearCheck, run } from "./run.ts";
 import { planE2e, e2eResult } from "./e2e.ts";
-import { distinctAssertion, clip, legacyResult, reviewTestSummary } from "./test-summary.ts";
+import { legacyResult, reviewTestSummary } from "./test-summary.ts";
 import { snapshot, differences } from "./snapshot.ts";
 import { executeStaticReview, extensionMaterial, piReviewer, reviewKnowledgeMaterial, windowNoteMaterial } from "./review-call.ts";
 import { knowledgeWarnings, snapshotProject } from "./knowledge.ts";
@@ -21,25 +21,25 @@ export async function prepare(l:Ledger,j:Entry):Promise<Outcome> {
   if (!t.e2e) await snapshot(t,cwd,j.sha!,join(l.dir,"snapshot-base.json"),"scenario",{deadline:Date.now()+t.limits.测试.timeoutMin*60000});
   return {result:"成功",baseFiles,value:{projectKnowledgeHash:snapshotProject(t,j.sha!),knowledgeWarnings:knowledgeWarnings(repo,j.sha!,t.profile)}};
 }
+export function supersededCheck(j:Entry, latest?:string): Outcome | undefined {
+  if (latest && j.sha!==latest && (j.step==="复测" || j.step==="评审")) return {result:"作废",text:`新交付 ${latest} 到达`};
+}
 export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promise<Outcome> {
   const {step}=j, {sha,base,key,hashes,test,e2e,tree,files}=b, cwd=checkWorktree(l.dir), t={...l.task,worktree:cwd,baseCommit:base,test};
-  const start=Date.now(), deadline=start+t.limits.测试.timeoutMin*60000, marker=checkAttempt(l.dir), verify=(commit=sha)=>checkPin(cwd,commit,Object.keys(files));
-  const setup=async (commit:string,label:string)=>{
-    clearCheck(t); gitText(t.repo,["worktree","add","--detach",cwd,commit]); copyLocal(t,cwd); verify(commit);
-    await projectCommand(t,"setup",join(l.dir,`setup-${j.n}-${label}.log`),{deadline:label==="base" ? Date.now()+t.limits.测试.timeoutMin*60000 : deadline});
-    verify(commit);
-  };
-  const testAt=async(commit:string,label:string,selected?:typeof e2e)=>{
-    const plan=e2e && planE2e(t,commit,randomUUID(),hashes,e2e,selected);
-    const log=plan ? join(plan.dir,"test.log") : join(l.dir,`test-${commit}-${j.n}-${label}.log`);
-    const result=await projectCommand(t,"test",log,{
-      deadline:label==="base" ? Date.now()+t.limits.测试.timeoutMin*60000 : deadline, planEnv:{LOOP_E2E_DIR:plan?.dir}
-    });
-    verify(commit); return {data:plan ? e2eResult(plan,test,result) : legacyResult(test,log,result),timedOut:!!result?.killed,selected:plan?.plan.scenarios,output:result?.output ?? ""};
+  const start=Date.now(), deadline=start+t.limits.测试.timeoutMin*60000, marker=checkAttempt(l.dir), verify=()=>checkPin(cwd,sha,Object.keys(files));
+  const setup=async (label:string)=>{
+    clearCheck(t); gitText(t.repo,["worktree","add","--detach",cwd,sha]); copyLocal(t,cwd); verify();
+    await projectCommand(t,"setup",join(l.dir,`setup-${j.n}-${label}.log`),{deadline});
+    verify();
   };
   const rec=(data:Pick<Check,"result"|"evidence"|"detail"|"attempt">)=>({...hashes,...span(start),commit:sha,tree,step:step!,...data});
   if (step==="复测") {
-    await setup(sha,"test"); const {data,timedOut,selected,output}=await testAt(sha,"test");
+    await setup("test");
+    const plan=e2e && planE2e(t,sha,randomUUID(),hashes,e2e);
+    const log=plan ? join(plan.dir,"test.log") : join(l.dir,`test-${sha}-${j.n}-test.log`);
+    const run=await projectCommand(t,"test",log,{deadline,planEnv:{LOOP_E2E_DIR:plan?.dir}});
+    verify();
+    const data=plan ? e2eResult(plan,test,run) : legacyResult(test,log,run), timedOut=!!run?.killed;
     // 超时后只可重跑一次；第二次已知不稳是产品问题。
     const previous=l.rows.findLast(r=>r.type==="复测" && r.sha===sha && r.key===key && (r.kind==="超时" || r.kind==="产品" || r.check?.result==="通过")),
       testId=digest(test);
@@ -48,28 +48,13 @@ export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promi
     if (timedOut) return previous?.kind==="超时" ? product("同一提交复测重跑仍超时。\n"+data.detail) : {result:"失败",kind:"超时",text:data.detail,check:rec(data)};
     if (unstable && l.rows.some(r=>r.flaky===testId)) return product("同一测试第二次不稳。\n"+data.detail,testId);
     if (data.result==="环境未验证") return {result:"失败",kind:"重试",text:data.detail,check:rec(data)};
-    if (data.result==="失败") {
-      if (sha!==base) {
-        await setup(base,"base"); const control=await testAt(base,"base",selected); data.evidence.push(...control.data.evidence);
-        const assertion = selected?.length && !control.timedOut && control.data.result==="失败"
-          ? distinctAssertion(output,control.output) : undefined;
-        if (assertion) {
-          data.unit="失败";
-          return product(assertion+"\n"+data.detail);
-        }
-        if (control.data.result!=="通过") return {
-          result:"失败",kind:"重试",text:"起点也失败：\n"+control.data.detail,
-          check:rec({...data,result:"环境未验证",detail:data.detail+"\n起点也失败：\n"+control.data.detail})
-        };
-      }
-      return product(data.detail);
-    }
+    if (data.result==="失败") return product(data.detail);
     if (data.result==="通过" && !e2e) await snapshot(t,cwd,sha,join(l.dir,`snapshot-${sha}.json`),"scenario",{deadline});
     verify(); writeJson(marker,key); return {result:data.result,check:rec(data),flaky:unstable ? testId : undefined};
   }
   const checked=evidence(l.rows,sha,key,tree).test, previous=l.rows.findLast(r=>r.type==="发回" && r.step==="评审"), delivery=l.delivery;
   if (!checked?.check || !["通过","没验证"].includes(checked.check.result)) throw new InputError("没有同输入的复测结论");
-  if (!existsSync(join(cwd,".git")) || optionalJson(marker)!==key) await setup(sha,"review"); verify();
+  if (!existsSync(join(cwd,".git")) || optionalJson(marker)!==key) await setup("review"); verify();
   const prior=l.rows.find(r=>r.n===previous?.ref),
     same=prior?.sha && prior.check?.promptHash===hashes.promptHash && prior.check.acceptanceHash===hashes.acceptanceHash && baseOf(l,prior.sha)===base;
   const diff=(...args:string[])=>git(cwd,["diff","--no-ext-diff","--no-textconv","--no-renames",...args,same ? prior.sha! : base,sha,"--"]);
@@ -97,7 +82,7 @@ export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promi
   verify(); const r=out.review,{attempt}=checked.check;
   if (!r) return {result:"失败",kind:"重试",text:out.error,check:rec({result:"失败",detail:out.error,evidence:out.evidence,attempt})};
   const result=r.mustFix.length ? "必修" : "通过";
-  return {result,blocker:r.blocker,value:{items:r.mustFix,itemNumbers:r.itemNumbers,minor:r.minor,questions:r.questions,ruleReceipt:r.ruleReceipt,acceptedObjections:r.acceptedObjections,round,ruleHashes:knowledge.hashes},
+  return {result,blocker:r.blocker,value:{items:r.mustFix,itemNumbers:r.itemNumbers,minor:r.minor,questions:r.questions,ruleReceipt:r.ruleReceipt,acceptedObjections:r.acceptedObjections,unfixed:r.unfixed,round,ruleHashes:knowledge.hashes},
     check:rec({result,detail:r.mustFix.join("\n"),evidence:out.evidence,attempt})};
 }
 export async function triage(l:Ledger,j:Entry):Promise<Outcome> {
