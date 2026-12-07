@@ -2,7 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
-import { fixture, write, writeFixtureScript, deliverAndSettle, until, sq } from "./helpers.ts";
+import { fixture, fakeLeadActions, write, writeFixtureScript, deliverAndSettle, until, sq } from "./helpers.ts";
 import { Ledger } from "../src/core/store.ts";
 import { pathToFileURL } from "node:url";
 import { state } from "../src/core/state.ts";
@@ -25,19 +25,20 @@ test("部署 · 绑最后收货 SHA、隔离检出、前后快照、重复不部
   assert.equal(readFileSync(join(r.evidenceDir,"snapshot-after.json"),"utf8").trim(),'{"good":true}');assert(!f.git("worktree","list").includes("dev-loop-check-"));
   assert.deepEqual(await f.call(["部署",x.executionId]),r);assert.equal((await f.call(["退回",x.executionId])).result,"已退回");assert.equal(f.git("rev-parse","dev"),x.baseCommit);
 });
-for (const good of [true,false]) test(`部署 · 合入后探活失败，回退${good?"成功":"失败"}均保留现场、不发回开发`,async t=>{
+for (const good of [true,false]) test(`部署 · 探活失败，${good?"回退成功交组长":"回退也失败直接上报"}，不发回开发`,async t=>{
   const f=project(t,"exit 1",good?"exit 0":"exit 1",["开发评审","测试","合入","部署"]),x=await f.prepare();write(join(x.worktree,"src/app.txt"),"deployed version\n");await deliverAndSettle(x.dir);
-  const l=await f.pump(x.dir,l=>!!l.last("发回") || !!state(l).wait);
+  const l=await f.pump(x.dir,l=>good ? l.rows.some(r=>r.event==="工具失败" && r.step==="部署") : !!state(l).wait);
   assert.equal(l.last("部署")!.check!.result,good?"部署失败，已回退":"部署失败，回退也失败");
   assert.equal(l.last("合入")?.result,"成功");assert.equal(l.last("发回"),undefined);
-  assert.equal(state(l).wait?.wait,"环境修不好");
+  assert.equal(state(l).wait?.wait,good ? undefined : "环境修不好");
 });
 
 for (const stopped of [false,true]) test(`R2-4 · 部分发布后杀 worker${stopped ? "并停止" : ""}，接管先用原证据回退`,async t=>{
   const f=project(t,"exit 0","exit 0",["开发评审","测试","合入","部署"]), log=sq(join(f.base,"sequence")), ready=sq(join(f.base,"deploy-started"));
   writeFixtureScript(join(f.repo,"deploy.sh"),"sh",`echo cmd >> ${log}\nif [ ! -e ${ready} ]; then echo original > "$LOOP_EVIDENCE_DIR/origin"; touch ${ready}; while :; do sleep .03; done; fi\n`);
   writeFixtureScript(join(f.repo,"rollback.sh"),"sh",`grep -qx original "$LOOP_EVIDENCE_DIR/origin" || exit 2\necho "$LOOP_DEPLOY_FAILED" >> ${log}\n`);
-  f.git("add",".");f.git("commit","-m","interruptible deploy");const x=await f.prepare();write(join(x.worktree,"src/app.txt"),"version\n");await deliverAndSettle(x.dir);
+  f.git("add",".");f.git("commit","-m","interruptible deploy");
+  fakeLeadActions(f,`if(has('工具失败')) act('收尾',{step:'部署',sha:wake.sha}); else later();`);const x=await f.prepare();write(join(x.worktree,"src/app.txt"),"version\n");await deliverAndSettle(x.dir);
   const l=await f.pump(x.dir,l=>existsSync(join(f.base,"deploy-started"))), owner=state(l).running!.owner!;
   assert.equal(state(l).running!.step,"部署");process.kill(owner.pid,"SIGKILL");await until(x.dir,()=>alive(owner),v=>!v);
   if (stopped) await f.call(["停止",x.executionId]);
@@ -52,7 +53,8 @@ test("R3-1 · spawn 已返回但未登记时杀 worker，旧部署脚本不能�
   const f=project(t,"exit 0","exit 0",["开发评审","测试","合入","部署"]), fault=join(f.base,"injected.json"), go=join(f.base,"let-old-write"), sequence=join(f.base,"sequence");
   writeFixtureScript(join(f.repo,"deploy.sh"),"sh",`if [ "$TEST_UNRECORDED" = yes ]; then\nwhile [ ! -e ${sq(go)} ]; do sleep .03; done\necho escaped >> ${sq(sequence)}\nelse echo cmd >> ${sq(sequence)}; fi\n`);
   writeFixtureScript(join(f.repo,"rollback.sh"),"sh",`echo "$LOOP_DEPLOY_FAILED" >> ${sq(sequence)}\n`);
-  f.git("add",".");f.git("commit","-m","deploy handshake doubles");const x=await f.prepare();write(join(x.worktree,"src/app.txt"),"version\n");await deliverAndSettle(x.dir);
+  f.git("add",".");f.git("commit","-m","deploy handshake doubles");
+  fakeLeadActions(f,`if(has('工具失败')) act('收尾',{step:'部署',sha:wake.sha}); else later();`);const x=await f.prepare();write(join(x.worktree,"src/app.txt"),"version\n");await deliverAndSettle(x.dir);
   const shim=write(join(f.base,"kill-before-register.mjs"),`
 import cp from 'node:child_process'; import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
 const fault=${JSON.stringify(fault)}, spawn=cp.spawn;
@@ -84,7 +86,7 @@ for (const mode of ["cmd成功","cmd后回退","回退中"]) test(`R2-5 · ${mod
   write(gate,"");const finished=await f.pump(x.dir,l=>!!l.last("部署")?.check), actual=finished.last("部署")!.check!;
   assert.equal(actual.result,failed ? "部署失败，已回退" : "已部署");
   if(failed) assert.equal(readFileSync(join(actual.evidence[1],"rollback-cause"),"utf8"),"check\n");
-  await f.call(["tick","--all"]);assert(existsSync(x.worktree));assert.equal(state(finished).stop?.result,"已停止");assert(!new Ledger(x.dir).last("释放"));
+  f.pulse();assert(existsSync(x.worktree));assert.equal(state(finished).stop?.result,"已停止");assert(!new Ledger(x.dir).last("释放"));
 });
 
 test("部署 · 脚本不是检出中的可执行普通文件则不运行",async t=>{

@@ -1,9 +1,9 @@
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { changedPromptRunner, fixture, until, write, sq, PASS, MUST, ROOT, NODE, getJson, writeFixtureScript } from "./helpers.ts";
+import { changedPromptRunner, fixture, fakeLeadActions, until, write, sq, PASS, MUST, ROOT, NODE, getJson, writeFixtureScript } from "./helpers.ts";
 import { Ledger, locked, checksOf, PHASES } from "../src/core/store.ts";
 import { state } from "../src/core/state.ts";
 import { digest, jsonLines } from "../src/infra/files.ts";
@@ -16,8 +16,11 @@ const latestReview=(l:Ledger)=>l.rows.findLast(r=>r.type==="评审" && r.check);
 const complete=(l:Ledger)=>!!l.last("完成");
 const thaw=(dir:string,name:string)=>write(join(dir,name),"1");
 
- test("T1/T2 · 同一测试首次超时重跑通过但记不稳；第二次不稳发回",async t=>{
-  const f=fixture(t), x=await f.prepare();
+describe("隔离检查与账本",{concurrency:2},cases);
+function cases() {
+test("T1/T2 · 组长重跑超时复测，首次记不稳，第二次发回",async t=>{
+  const f=fixture(t);
+  fakeLeadActions(f,`if(has('工具失败')) act('重跑',{step:'复测',sha:wake.sha}); else later();`);const x=await f.prepare();
   for(let n=1;n<=2;n++) {
     change(new Ledger(x.dir),`修复 ${n}`); const {commit}=await receiver(f,x.dir);
     const b=state(new Ledger(x.dir)).b!;
@@ -31,8 +34,9 @@ const thaw=(dir:string,name:string)=>write(join(dir,name),"1");
   }
 });
 
-test("R2-7 · 不稳重跑被杀后接管仍按第二次不稳发回",async t=>{
-  const f=fixture(t,{test:`if [ -e "$LOOP_TASK_DIR/pause" ] && (set -C; : > "$LOOP_TASK_DIR/retest-started") 2>/dev/null; then while :; do sleep .03; done; fi`}), x=await f.prepare();
+test("R2-7 · 不稳重跑被杀后由组长再放行，第二次不稳仍发回",async t=>{
+  const f=fixture(t,{test:`if [ -e "$LOOP_TASK_DIR/pause" ] && (set -C; : > "$LOOP_TASK_DIR/retest-started") 2>/dev/null; then while :; do sleep .03; done; fi`});
+  fakeLeadActions(f,`if(has('工具失败')) act('重跑',{step:'复测',sha:wake.sha}); else later();`);const x=await f.prepare();
   const timeout=()=>locked(x.dir,l=>{const {sha,key}=state(l),j=l.add({type:"开始",step:"复测",sha,key});l.add({type:"复测",step:"复测",sha,key,ref:j.n,kind:"超时",result:"失败"});});
   change(new Ledger(x.dir),"第一次");await receiver(f,x.dir);timeout();const first=await f.pump(x.dir,complete);assert(first.last("复测")?.flaky);
   change(first,"第二次");const {commit}=await receiver(f,x.dir);timeout();thaw(x.dir,"pause");
@@ -54,9 +58,9 @@ const append=fs.appendFileSync;fs.appendFileSync=(path,bytes,...opts)=>{if(path.
   await f.call(["停止",x.executionId]);assert.equal(new Ledger(dir).last("停")?.n,5);
 });
 
-test("T3/T4/T6 · 检查期间十次并发叫醒只启动一份；闲窗不分诊；迟到旧评审作废不扣轮",async t=>{
+test("T3/T4/T6 · 并发 tick 只启动一份检查，闲窗不唤组长，旧评审作废不扣轮",async t=>{
   const f=fixture(t,{test:'touch "$LOOP_TASK_DIR/test-running"; while [ ! -e "$LOOP_TASK_DIR/test-go" ]; do sleep .03; done',reviewer:`touch "$LOOP_TASK_DIR/review-running"; while [ ! -e "$LOOP_TASK_DIR/review-go" ]; do sleep .03; done\nif [ "$LOOP_JOB" = "$(cat "$LOOP_TASK_DIR/old-review")" ]; then printf %s ${sq(MUST)}; else printf %s ${sq(PASS)}; fi`});
-  const {taskDir:dir}=await f.call(["启动",f.card]);let l=await f.pump(dir,l=>state(l).busy), pid=state(l).window!.owner!.pid;
+  const {taskDir:dir}=await f.call(["启动",f.card]);let l=await f.pump(dir,l=>state(l,false).busy), pid=state(l,false).window!.owner!.pid;
   change(l,"第一版");const {commit:first}=await receiver(f,dir);
   put(join(dir,"window-control.jsonl"),{pid,type:"settle"});
   l=await f.pump(dir,l=>existsSync(join(dir,"test-running")));
@@ -65,8 +69,9 @@ test("T3/T4/T6 · 检查期间十次并发叫醒只启动一份；闲窗不分�
   assert.equal(new Ledger(dir).rows.filter(r=>r.type==="开始" && r.step==="复测" && r.sha===first).length,1);
   thaw(dir,"test-go");l=await f.pump(dir,l=>existsSync(join(dir,"review-running")));
   const active=state(l).running!;assert.equal(active.step,"评审");write(join(dir,"old-review"),String(active.n));
-  for(let i=0;i<3;i++)await f.call(["tick","--all"]); assert.equal(text(inbox),before);assert(!new Ledger(dir).last("分诊"));
-  put(join(dir,"window-control.jsonl"),{pid,type:"turn"});await until(dir,()=>state(new Ledger(dir)).busy,Boolean);
+  for(let i=0;i<3;i++) f.pulse(); assert.equal(text(inbox),before);
+  assert(!new Ledger(dir).rows.some(r=>r.n>active.n && r.type==="调度" && r.step==="组长"));
+  put(join(dir,"window-control.jsonl"),{pid,type:"turn"});await until(dir,()=>state(new Ledger(dir),false).busy,Boolean);
   change(l,"第二版");const {commit:latest}=await receiver(f,dir);put(join(dir,"window-control.jsonl"),{pid,type:"settle"});
   thaw(dir,"review-go");l=await f.pump(dir,complete);
   const reviews=l.rows.filter(r=>r.type==="评审");
@@ -109,28 +114,50 @@ test("T7 / G1 · 复测失败直接发回，账本和日志不跑起点",async t
 });
 
 test("T14 · 三层覆盖固定；修改源配置不改变既有卡的模型与预算",async t=>{
-  const f=fixture(t,{config:{reviewerThinking:"medium",cardRetryBudget:2,limits:{测试:{timeoutMin:11,maxRepairs:1},开发评审:{timeoutMin:9}}},card:{limits:{测试:{maxRepairs:6}}}});const x=await f.prepare();
-  write(join(f.repo,".autoreview.json"),JSON.stringify({setup:"exit 1",reviewerThinking:"low",cardRetryBudget:0}));
-  const {config}=new Ledger(x.dir).task;assert.equal(config.reviewerThinking,"medium");assert.equal(config.triageThinking,"xhigh");assert.equal(config.triageModel,"openai-codex/gpt-6.2-sol");
-  assert.deepEqual(config.limits.测试,{timeoutMin:11,maxRepairs:6});assert.equal(config.limits.开发评审.timeoutMin,9);assert.equal(config.limits.开发评审.maxRepairs,4);assert.equal(config.cardRetryBudget,2);
+  const legacy={triageModel:17,triageThinking:null,retry:{times:"ignored"},cardRetryBudget:"ignored"};
+  const f=fixture(t,{config:{...legacy,reviewerThinking:"medium",lead:{cmd:"idle-lead.cjs",maxWakes:6,extraRounds:{评审:2}},limits:{测试:{timeoutMin:11,maxRepairs:1},开发评审:{timeoutMin:9}}},card:{limits:{测试:{maxRepairs:6}}}});const x=await f.prepare();
+  write(join(f.repo,".autoreview.json"),JSON.stringify({setup:"exit 1",reviewerThinking:"low",lead:{maxWakes:1}}));
+  const {config}=new Ledger(x.dir).task;assert.equal(config.reviewerThinking,"medium");assert.equal(config.lead?.thinking,"xhigh");
+  assert.equal(config.lead?.maxWakes,6);assert.deepEqual(config.lead?.extraRounds,{复测:3,评审:2,部署:2});
+  assert.deepEqual(config.limits.测试,{timeoutMin:11,maxRepairs:6});assert.equal(config.limits.开发评审.timeoutMin,9);assert.equal(config.limits.开发评审.maxRepairs,4);
+  for (const k of Object.keys(legacy)) assert(!Object.hasOwn(config,k));
 });
 
 test("T17 · PA 回执、公开阶段、等待翻译；显式未验证意图才放行部署",async t=>{
-  const f=fixture(t,{config:{deploy:{cmd:"deploy.sh",check:"check.sh",rollback:"rollback.sh"},retry:{times:0}},reviewer:`printf %s ${sq(MUST)}`});
+  const f=fixture(t,{test:"无：夹具没有复测",config:{deploy:{cmd:"deploy.sh",check:"check.sh",rollback:"rollback.sh"}}});
   for(const file of ["deploy","check","rollback"]) writeFixtureScript(join(f.repo,file+".sh"),"sh",`echo ${file} >> "$LOOP_EVIDENCE_DIR/did"`);
   f.git("add",".");f.git("commit","-m","fake deploy");
   const args=["启动",f.card,"--派单编号","delivery-1","--指令编号","instruction-1"], r=await f.call(args);assert.deepEqual(await f.call(args),r);
   assert.equal(r.state,"working");assert(r.status.endsWith("status.json"));
   await f.call(["准备",r.executionId]);const l=()=>new Ledger(r.taskDir), x=l().task;
   await f.call(["提问","是否删旧入口"],x.worktree,{LOOP_TASK_DIR:x.dir});
-  const listed=(await f.call(["查询","--all","--brief"])).executions[0];assert.equal(listed.protocol,"loop-status/1");assert.equal(listed.dispatchId,"delivery-1");assert.equal(listed.loop.wait,"需求疑问");
+  const listed=(await f.call(["查询","--all","--brief"])).executions[0];assert.equal(listed.protocol,"loop-status/1");assert.equal(listed.dispatchId,"delivery-1");assert.equal(listed.loop.wait,null);
   await f.call(["答复",x.executionId,"--话","不删"]);assert.equal(l().last("答复")!.text,"不删");
   locked(x.dir,b=>b.add({type:"发回",step:"评审",level:"评审",count:1,wait:"轮数用完",text:"已用完"}));
   const more=await f.call(["续跑",x.executionId]);assert.equal(more.status.loop.reviewAllowance,5);
   locked(x.dir,b=>b.add({type:"等本人",step:"复测",wait:"环境修不好",text:"网络"}));
   assert.equal((await f.call(["查询",x.executionId])).executions[0].loop.wait,"复测环境未就绪");await f.call(["续跑",x.executionId]);assert(l().last("续跑"));
   change(l(),"manual unverified");const {commit}=await receiver(f,x.dir);
-  assert((await f.call(["合入",x.executionId,"--接受未验证","--话","接受未验证"])).unverified);
+  const accept=()=>f.call(["合入",x.executionId,"--接受未验证","--话","接受未验证"]);
+  await assert.rejects(accept(),/当前没有可接受的未验证项/);
+  await f.call(["复测",x.executionId]);
+  locked(x.dir,b=>b.add({type:"疑问",text:"确认兼容性"}));
+  await assert.rejects(accept(),/先答复开发提问/);
+  locked(x.dir,b=>{
+    b.add({type:"答复",text:"是"});
+    const unrelated=b.add({type:"事件",event:"答复",sha:commit});
+    const eligible=b.add({type:"事件",event:"未验证",sha:commit});
+    const nested=b.add({type:"组长动作",action:"稍后",for:[unrelated.n,eligible.n]});
+    b.add({type:"等本人",by:"组长",wait:"需求疑问",for:[nested.n],text:"要定：确认兼容性"});
+  });
+  await assert.rejects(accept(),/先答复上报/);
+  assert.equal(l().last("接受未验证"),undefined);assert.equal(f.git("rev-parse","dev"),x.baseCommit);
+  locked(x.dir,b=>{
+    b.add({type:"答复",text:"不需要再确认"});
+    const trigger=b.rows.find(r=>r.event==="未验证")!;
+    b.add({type:"等本人",by:"组长",wait:"需求疑问",for:[trigger.n],text:"要定：是否接受未验证"});
+  });
+  assert((await accept()).unverified);assert.equal(state(l()).wait,undefined);
   assert.equal(l().last("接受未验证")!.text,"接受未验证");const deployed=await f.call(["部署",x.executionId]);
   assert.equal(deployed.commit,commit);assert.equal(deployed.result,"已部署");assert.deepEqual(await f.call(["部署",x.executionId]),deployed);
   const after=getJson(r.status);assert(PHASES.includes(after.loop.phase));assert.equal(after.loop.phase,"已部署");assert.equal(after.state,"completed");
@@ -192,3 +219,4 @@ test("A10 · 旧文件回放只读：自动、保留及无原话的未验证差�
   const checks=join(dir,"checks.jsonl");for(const [step,result] of [["复测","通过"],["评审","通过"],["合入","已合入（未验证）"]]) put(checks,{step,result,commit:step==="合入"?"b".repeat(40):sha,tree:sha,promptHash:"p",acceptanceHash:"a",endedAt:now});
   const before=text(checks), r=replay(f.root);assert.equal(r.oldAllowed,r.newAllowed);assert.equal(r.mismatches.length,1);assert.deepEqual(r.stops.map(s=>s.route),["自动补步骤","保留"]);assert.equal(text(checks),before);
 });
+}

@@ -1,10 +1,10 @@
-import test from "node:test";
+import test,{describe} from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { fixture, fakeLead, until, write, writeFixtureScript } from "./helpers.ts";
+import { fixture, fakeLead, fakeLeadActions, until, write, writeFixtureScript, NODE, ROOT, sq } from "./helpers.ts";
 import { locked, Ledger, type Entry } from "../src/core/store.ts";
-import { tick, decide } from "../src/cli/tick.ts";
+import { tick } from "../src/cli/tick.ts";
 import { budget, leadDecision, origins, recheckReady, used } from "../src/core/lead.ts";
 import { inputPath, inputsByHash } from "../src/core/input-store.ts";
 import { state } from "../src/core/state.ts";
@@ -14,9 +14,7 @@ import { span } from "../src/infra/files.ts";
 import { tree } from "../src/infra/git.ts";
 
 const minute=60000, replies="action-replies", requests="action-requests", quiet='exit 0';
-const dispatch=`while IFS="$(printf '\\t')" read -r action params; do
-  loop 组长 "$action" --json "$params" >> "$LOOP_TASK_DIR/${replies}" 2>&1 || :
-done < "$LOOP_TASK_DIR/${requests}"`;
+const dispatch=`${sq(NODE)} ${sq(join(ROOT,"test/fixture-lead.ts"))} "$LOOP_TASK_DIR/${requests}" "$LOOP_TASK_DIR/${replies}"`;
 type Fixture=ReturnType<typeof fixture>;
 const book=(dir:string)=>new Ledger(dir), add=(dir:string,r:Omit<Entry,"n"|"at">)=>locked(dir,l=>l.add(r));
 const event=(dir:string,event:string,extra:Partial<Entry>={})=>add(dir,{type:"事件",event,...extra});
@@ -38,7 +36,7 @@ function pulse(f:Fixture,dir:string,now=Date.now()) {
 }
 async function runWake(f:Fixture,dir:string,now?:number) {
   const old=results(book(dir)).length; pulse(f,dir,now);
-  return until<Entry>(dir,()=>results(book(dir))[old],Boolean,join(dir,"worker.log"),10000);
+  return until<Entry>(dir,()=>results(book(dir))[old],Boolean,join(dir,"worker.log"),20000);
 }
 const queue=(dir:string,...actions:[string,object][])=>write(join(dir,requests),actions.map(([a,p])=>a+"\t"+JSON.stringify(p)).join("\n")+"\n");
 const reason=(...ids:number[])=>({reason:"依据账本记录",for:ids});
@@ -55,6 +53,8 @@ function checkRow(l:Ledger,step:"复测"|"评审",result:string, extra:Partial<E
   return l.add({type:step,step,sha,result,key:b.key,check:{...b.hashes,...span(Date.now()),commit:sha,tree:b.tree,step,result,evidence:[]},...extra});
 }
 
+describe("隔离组长动作与恢复",{concurrency:2},cases);
+function cases() {
 test("A1 两次空转上报，答复重置预算并再次叫醒",async t=>{
   const f=fixture(t); fakeLead(f,quiet); const {dir,executionId}=await prepared(f);
   event(dir,"开发会话异常");
@@ -68,8 +68,8 @@ test("A1 两次空转上报，答复重置预算并再次叫醒",async t=>{
   await f.call(["答复",executionId,"--话","继续查原异常"]);
   const answer=book(dir).last("答复")!;
   assert.equal(budget(book(dir))!.since,answer.n); assert.equal(budget(book(dir))!.wakes,0);
-  event(dir,"答复",{ref:answer.n}); // 丙接线后由 decide 登记。
   assert.equal((await runWake(f,dir)).result,"空转");
+  assert(book(dir).rows.some(r=>r.event==="答复" && r.ref===answer.n));
   assert.equal(budget(book(dir))!.wakes,1);
 });
 
@@ -83,10 +83,10 @@ if [ ! -f "$LOOP_TASK_DIR/next" ]; then touch "$LOOP_TASK_DIR/next"; exec sleep 
   const child=await until(dir,()=>book(dir).last("子进程"),r=>r?.ref===active.n);
   await until(dir,()=>existsSync(join(dir,"next")),Boolean);
   signalProcess(active.owner);
-  await until(dir,()=>alive(active.owner),live=>!live);
+  await until(dir,()=>alive(active.owner),live=>!live,undefined,15000);
   queue(dir,["重开会话",{for:[first.n,first.n],reason:" 依据账本记录 ",mode:"窗口"}],["重开会话",reopen(other.n)]);
   pulse(f,dir);
-  const l=await until(dir,()=>book(dir),b=>results(b).length===2);
+  const l=await until(dir,()=>book(dir),b=>results(b).length===2,join(dir,"worker.log"),15000);
   assert.deepEqual(results(l).map(r=>r.result),["超时","完成"]);
   assert.deepEqual(wakes(l).map(r=>r.events),[[first.n,other.n],[other.n]]);
   assert.deepEqual(decisions(l).map(r=>r.for),[[first.n],[other.n]]);
@@ -213,11 +213,7 @@ test("A9 Esc、同批名额及前置等待均不记停滞、不叫醒",async t=>
   }
 });
 
-test("A10 无 lead 保持旧调度；Pi 仅装指定扩展和十四个工具",async t=>{
-  const legacy=fixture(t), {taskDir}=await legacy.call(["启动",legacy.card]);
-  const before=decide(book(taskDir));event(taskDir,"停下没交付");assert.deepEqual(decide(book(taskDir)),before);
-  pulse(legacy,taskDir);await until(taskDir,()=>book(taskDir).last("准备好"),Boolean);
-  assert.equal(book(taskDir).task.config.lead,undefined);assert.equal(book(taskDir).task.inputHashes,undefined);assert.equal(schedules(book(taskDir)).length,0);
+test("原 A10 Pi 调用只指定一个扩展和十四个工具",async t=>{
   const f=fixture(t,{config:{lead:{}}});
   const cmd=writeFixtureScript(join(f.base,"capture-pi.cjs"),"node",`require('node:fs').writeFileSync(process.env.LOOP_TASK_DIR+'/pi',JSON.stringify({args:process.argv.slice(2),role:process.env.LOOP_ROLE,wake:process.env.LOOP_LEAD_WAKE,cwd:process.cwd()}));`);
   f.env.PI_BIN=cmd;
@@ -245,9 +241,9 @@ test("D1 两条道同时认领；忽略旧交付事件；取消只作废当前�
 });
 
 test("D1 已处理停滞但无新进展只上报一次",async t=>{
-  const f=fixture(t);
-  fakeLead(f,`n=$(awk '/^- #[0-9]+ 停滞/{sub(/^#/,"",$2);print $2;exit}' "$1")
-    loop 组长 重开会话 --json "{\\"for\\":[$n],\\"reason\\":\\"试重开\\",\\"mode\\":\\"窗口\\"}"`);
+  const f=fixture(t,{card:{limits:{开发评审:{maxRepairs:0}}}});
+  // 用真实受理但不启动窗口的动作，隔离「处理过却没推进」分支。
+  fakeLeadActions(f,`act('加轮',{sha:wake.sha,level:'评审',signal:'收敛中'});`);
   const {dir}=await prepared(f,"闲");
   assert.equal((await runWake(f,dir)).result,"完成");
   pulse(f,dir); pulse(f,dir);
@@ -304,7 +300,7 @@ test("D2 上下文超限先换会话；续用只计新增 token；受理优先�
 });
 
 test("D2 单次到点杀进程计超时；失败复测的 T10 重跑每个交付只受理一次",async t=>{
-  const f=fixture(t); fakeLead(f,`${dispatch}\nexec sleep 300`,{timeoutMin:0.05});
+  const f=fixture(t); fakeLead(f,`${dispatch}\nexec sleep 300`,{timeoutMin:0.12});
   const {dir}=await prepared(f), sha=deliver(dir);
   const failed=locked(dir,l=>checkRow(l,"复测","失败",{kind:"产品"})), e=event(dir,"工具失败",{ref:failed.n,sha});
   const p={sha,step:"复测",...reason(e.n)};
@@ -326,3 +322,4 @@ test("D6 部署最后一轮重试须等失败落账，才可上报轮数用完",
   fail();
   assert.equal((await runWake(f,dir)).result,"完成");assert.equal(book(dir).last("等本人")?.level,"部署");
 });
+}

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { optionalJson, writeJson } from "./files.ts";
 import { signalProcess, identity, type Identity } from "./exec.ts";
 export function idleSleep(dir:string,working:boolean,interval:number,now=Date.now(),env=process.env) {
-  if (process.platform!=="darwin" && !env.LOOP_CAFFEINATE_CMD) return;
+  if (env.LOOP_CAFFEINATE_CMD==="" || process.platform!=="darwin" && !env.LOOP_CAFFEINATE_CMD) return;
   const file=join(dir,"idle-sleep.json"), warn=(e:unknown)=>{try{appendFileSync(join(dir,"idle-sleep.log"),String(e)+"\n");}catch{}};
   try {
     const old=optionalJson<Identity & {renewAt:number}>(file);

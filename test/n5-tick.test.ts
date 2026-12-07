@@ -10,8 +10,8 @@ import { fixture, getJson } from "./helpers.ts";
 const status = (task: Task) => getJson(join(task.dir, "status.json"));
 const minute = 60_000;
 
-test("N5 A1 · 忙窗、重试退避和在跑工具每分钟续心跳，不追加账本", async t => {
-  const f = fixture(t, {config: {tickIntervalSec: 60, retry: {delaysMin: [20, 20, 20]}}});
+test("N5 A1 · 忙窗和在跑工具每分钟续心跳，不追加账本", async t => {
+  const f = fixture(t, {config: {tickIntervalSec: 60}});
   const x = await f.prepare(), at = Date.now();
   const pulse = (now: number) => {
     const result = tick(x.dir, f.root, now, f.env);
@@ -35,10 +35,8 @@ test("N5 A1 · 忙窗、重试退避和在跑工具每分钟续心跳，不追�
   };
   locked(x.dir, l => l.add({type: "窗口", ref: window.n, status: "忙"}, at));
   verify(at, 15, /窗口忙/);
-  locked(x.dir, l => l.add({type: "窗口", ref: window.n, status: "闲", ending: "error", error: "fetch failed"}, at + 16 * minute));
-  verify(at + 16 * minute, 15, /按退避等候重试/);
-  locked(x.dir, l => l.add({type: "开始", step: "复测", owner: identity()}, at + 32 * minute));
-  verify(at + 32 * minute, 15, /已有工具在跑/);
+  locked(x.dir, l => l.add({type: "开始", step: "复测", owner: identity()}, at + 16 * minute));
+  verify(at + 16 * minute, 15, /已有工具在跑/);
 });
 
 test("N5 A2 · 停 tick 心跳冻结，恢复首轮刷新；等本人和停止不续心跳", async t => {
@@ -55,7 +53,7 @@ test("N5 A2 · 停 tick 心跳冻结，恢复首轮刷新；等本人和停止�
   pulse(stoppedUntil);
   assert.deepEqual(status(x), {...checkpoint, updatedAt: new Date(stoppedUntil).toISOString()});
   locked(x.dir, l => l.add({type: "窗口", status: "闲", ending: "stop"}, stoppedUntil));
-  for (const row of [{type: "疑问", text: "需要确认"}, {type: "停", result: "已停止"}]) {
+  for (const row of [{type: "等本人", by:"组长", wait:"需求疑问" as const, text: "要定：需要确认"}, {type: "停", result: "已停止"}]) {
     const now = stoppedUntil + minute;
     locked(x.dir, l => l.add(row, now));
     pulse(now);

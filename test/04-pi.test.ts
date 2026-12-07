@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import fs, { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -9,8 +9,9 @@ import { Ledger, locked, type Entry, type Task } from "../src/core/store.ts";
 import { binding } from "../src/core/inputs.ts";
 import { alive, identity } from "../src/infra/exec.ts";
 import { maybe } from "../src/infra/files.ts";
-import { fixture, write, writeFixtureScript, until, PASS, sq } from "./helpers.ts";
+import { fixture as makeFixture, write, writeFixtureScript, until, PASS, sq } from "./helpers.ts";
 
+const fixture=(t:Parameters<typeof makeFixture>[0],options:Parameters<typeof makeFixture>[1]={})=>makeFixture(t,{...options,reuseCli:true});
 type SessionEntry = {type:string; id:string; parentId:string|null; message?:{role:string;content:string}; details?:number};
 const history = [
   {type:"message",id:"first-turn",parentId:null,message:{role:"user",content:"先实现第一项"}},
@@ -108,9 +109,9 @@ test("N3 · Pi 显示等你、本人中止和正在运行的工具", async t => 
   const f = fixture(t), x = await f.prepare(), view = windowView(x);
   const query = async () => (await f.call(["查询", x.executionId, "--brief"])).executions[0];
   const append = (entry: Omit<Entry, "n" | "at">) => locked(x.dir, l => l.add(entry));
-  append({type: "疑问", wait: "需求疑问", text: "等确认"});
+  append({type: "等本人", by:"组长", wait: "需求疑问", text: "要定：等确认"});
   assert.equal((await query()).loop.phase, "等你");
-  assertWindow(view, x, "等你");
+  assertWindow(view, x, "等你", " · 要定：等确认");
 
   append({type: "答复", text: "继续"});
   append({type: "窗口", status: "闲", ending: "aborted", aborted: true});
@@ -141,9 +142,11 @@ const receipt = async (f: ReturnType<typeof fixture>, persist?: typeof appendFil
 };
 const complete = (f: ReturnType<typeof fixture>, x: Task) => f.pump(x.dir, l => !!l.last("完成"));
 const tickTwice = async (f: ReturnType<typeof fixture>) => {
-  for (let i = 0; i < 2; i++) assert.deepEqual((await f.call(["tick", "--all"])).errors, []);
+  for (let i = 0; i < 2; i++) assert.deepEqual(f.pulse().errors, []);
 };
 
+describe("隔离窗口及收尾",{concurrency:2},cases);
+function cases() {
 for (const words of ["部署", "合入、部署", "推送"]) test(`N5 A3 · 窗口说${words}，先合入再执行并显示两个提交号`, async t => {
   const f = fixture(t, {config: {deploy: {cmd: "deploy.sh", check: "check.sh", rollback: "rollback.sh"}}});
   writeFixtureScript(join(f.repo, "deploy.sh"), "sh", 'printf "%s" "$LOOP_DEPLOY_COMMIT" > "$LOOP_EVIDENCE_DIR/commit"\n');
@@ -271,7 +274,12 @@ syncBuiltinESMExports();`);
     assert.equal(result.value.devAfter, tip, "回执应是原合入提交，不是后来 dev 的 HEAD");
     assert.equal(f.git("rev-parse", `${tip}^2`), commit);
   } else assert.match(result.text!, /未确认.*合入/);
-  assertWindow(view, x, applied ? "已合入" : "合入失败");
+  if (applied) assertWindow(view,x,"已合入");
+  else {
+    const {title,status}=view.refresh();
+    assert.match(title!,new RegExp(`^【合入失败】${x.name}(?: · 组长处理：工具失败)? · 已用 0 评审轮$`));
+    assert.equal(status,"dev-loop "+title);
+  }
   assert.equal(view.messages.length, 1);
   assert(view.messages[0].includes(applied ? tip : result.text!));
   await tickTwice(f);
@@ -287,11 +295,11 @@ test("N4 A2 / N5 A6 · 评审中说合入或部署，通过后旧原话不补成
   const f = fixture(t, {reviewer: `touch "$LOOP_TASK_DIR/review-ready"
 while [ ! -e "$LOOP_TASK_DIR/review-go" ]; do sleep .03; done
 printf '%s' ${sq(PASS)}`});
-  const {x, view} = await receipt(f), before = f.git("rev-parse", "dev");
+  const {x, view, commit} = await receipt(f), before = f.git("rev-parse", "dev");
   const review = f.call(["评审", x.executionId]);
   try {
     await until(x.dir, () => existsSync(join(x.dir, "review-ready")), Boolean);
-    assertWindow(view, x, "评审中");
+    assertWindow(view, x, "评审中", ` · ${commit.slice(0,7)}（第 1 次交付）`);
     view.input("合入");
     view.input("部署");
     const inReview = new Ledger(x.dir);
@@ -321,20 +329,21 @@ test("N4 A4 / N5 A6 · 完成后表外说法只记窗口原话", async t => {
   assert.deepEqual(l.rows.filter(r => r.type === "窗口原话").map(r => r.text), others);
   assert(!l.rows.some(r => r.type.endsWith("意图") || r.type === "合入" || r.type === "部署"));
   assert.equal(f.git("rev-parse", "dev"), before);
-  assertWindow(view, x, "完成");
+  assert.match(view.refresh().title!, /^【完成】/);
   assert.deepEqual(view.messages, []);
 });
 
-test("N4 · 在等本人或 Esc 中止时说合入，解除等待但不补成合入意图", async t => {
+test("N4 · 未答提问不认收尾原话；Esc 中止时的原话不追认",  async t => {
   const f = fixture(t), {x, view} = await receipt(f), before = f.git("rev-parse", "dev");
   await f.call(["评审", x.executionId]);
   assertWindow(view, x, "收尾中"); // 调度还没记「完成」，窗口不提前显示可合入。
   await complete(f, x);
   await f.call(["提问", "请本人确认"], x.worktree, {LOOP_TASK_DIR: x.dir});
-  assertWindow(view, x, "等你");
+  assertWindow(view, x, "开发中·有疑问", " · 组长处理：开发提问");
   view.input("合入");
   await tickTwice(f);
-  assertWindow(view, x, "完成");
+  assertWindow(view, x, "开发中·有疑问", " · 组长处理：开发提问");
+  locked(x.dir,l=>l.add({type:"答复",text:"已确认。"}));
 
   view.abort();
   assertWindow(view, x, "本人中止");
@@ -345,7 +354,7 @@ test("N4 · 在等本人或 Esc 中止时说合入，解除等待但不补成合
   assert.equal(quoteIntents(l).length, 0);
   assert.equal(l.last("合入"), undefined);
   assert.equal(f.git("rev-parse", "dev"), before);
-  assertWindow(view, x, "完成");
+  assert.match(view.refresh().title!, /^【完成】/);
 });
 
 test("N4 复审 1 · 合入进程未退出时 tick 不下结论，快进后只补原提交号", async t => {
@@ -393,6 +402,8 @@ exit 0
   assert.equal(again.rows.filter(r => r.type === "合入").length, 1);
   assert.equal(f.git("rev-list", "--count", "--merges", "dev"), "1");
 });
+
+} // 修改进程内 fs 的两例仍串行，不与窗口用例重叠。
 
 for (const how of ["缺换行","截断 UTF-8 后已有后续对话"]) test(`N4 复审 2 · Pi 会话写满时不记送达，恢复后实际重发一次（${how}）`, async t => {
   const f = fixture(t);

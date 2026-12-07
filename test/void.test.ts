@@ -10,7 +10,7 @@ import { fixtureProcesses } from "./fixture-cleanup.ts";
 import { deliver, fixture, getJson, until, write } from "./helpers.ts";
 
 for (const tickFirst of [true,false]) test(tickFirst
-  ? "A1 · tick 作废 A 并启动 B，A 的晚到失败不落账"
+  ? "A1 · A 作废且晚到失败不落账，查询复测中显示 B 和 A 已作废"
   : "A2 · B 入账后 A 先返回，只写作废，不发回不扣轮",async t=>{
   const f=fixture(t,{test:[
     "if grep -q '^A$' src/app.txt; then",
@@ -59,7 +59,11 @@ for (const tickFirst of [true,false]) test(tickFirst
     {type:"复测",step:"复测",ref:start.n,sha:a,key:start.key,result:"作废",text:`新交付 ${b} 到达`}
   ]);
   assert.equal(book.last("发回"),undefined);
-  const {loop}= (await f.call(["查询",executionId])).executions[0];
+  const {loop,message}= (await f.call(["查询",executionId])).executions[0];
+  if (tickFirst) {
+    t.diagnostic(JSON.stringify({a,b,decisions:book.rows.filter(r=>r.rule!==undefined && r.step==="复测").map(r=>[r.step,r.sha,r.text]),rows:results.map(r=>[r.sha,r.result]),phase:loop.phase,message}));
+    assert.equal(loop.phase,"复测中");assert(message.includes(b.slice(0,7)));assert(message.includes(`${a.slice(0,7)} 的复测已作废`));
+  }
   assert.equal(loop.commit,b);
   assert.equal(loop.testReturns,0);
   assert.equal(loop.retest,undefined);

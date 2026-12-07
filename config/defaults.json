@@ -1,9 +1,13 @@
 {
   "developerModel": "openai-codex/gpt-6.2-sol", "developerThinking": "max",
   "reviewerModel": "openai-codex/gpt-6-astra", "reviewerThinking": "xhigh",
-  "triageModel": "openai-codex/gpt-6.2-sol", "triageThinking": "xhigh",
-  "retry": {"times": 3, "delaysMin": [1, 4, 16]},
-  "cardRetryBudget": 10, "newSessionAtContext": 0.5, "tickIntervalSec": 60,
+  "lead": {
+    "model": "openai-codex/gpt-6.2-sol", "thinking": "xhigh", "cmd": "",
+    "timeoutMin": 15, "maxWakes": 30, "maxMinutes": 120,
+    "extraRounds": {"复测": 3, "评审": 4, "部署": 2},
+    "retryDelaysMin": [1, 5, 15, 60], "giveUpHours": 12
+  },
+  "newSessionAtContext": 0.5, "tickIntervalSec": 60,
   "maxParallelCards": 1, "notifyAutoSummary": true,
   "limits": {
     "测试": {"maxRepairs": 3, "timeoutMin": 20},

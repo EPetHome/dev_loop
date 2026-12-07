@@ -13,8 +13,7 @@ export function candidate(l:Ledger) {
   const t=l.task, cwd=t.worktree; onBranch(t); const sha=head(cwd), prepared=l.last("准备好")?.baseFiles || {};
   const staged=new Set(git(cwd,["diff","--cached","--name-only","--no-renames","-z"]).split("\0").filter(Boolean));
   const dirty=releaseChanges(cwd).filter(p=>staged.has(p) || !Object.hasOwn(prepared,p) || workHash(cwd,p)!==prepared[p]).sort();
-  const key=digest(JSON.stringify([sha,git(cwd,["diff","--binary","--no-ext-diff","--no-textconv","HEAD","--"]),dirty.map(p=>[p,workHash(cwd,p)])]));
-  return {sha,dirty,key,changed:dirty.length>0 || sha!==(l.delivery?.commit || t.baseCommit),stagedLocal:[...staged].filter(p=>Object.hasOwn(prepared,p))};
+  return {sha,dirty,changed:dirty.length>0 || sha!==(l.delivery?.commit || t.baseCommit),stagedLocal:[...staged].filter(p=>Object.hasOwn(prepared,p))};
 }
 export function receive(l:Ledger,start:Entry) {
   const t=l.task,c=candidate(l),base=baseOf(l,c.sha),cwd=t.worktree,
@@ -39,8 +38,10 @@ export function receive(l:Ledger,start:Entry) {
     return path;
   });
   const unstaged=changes(cwd,true).filter(p=>c.dirty.includes(p)); if (unstaged.length) gitText(cwd,["add","-A","--",...unstaged]);
-  if (tree(cwd)!==gitText(cwd,["write-tree"])) gitText(cwd,["commit","-m","dev-loop: "+t.name]);
-  const commit=head(cwd), pinned=tree(cwd);
+  const original=tree(cwd), staged=gitText(cwd,["write-tree"]);
+  if (original!==staged) gitText(cwd,["commit","-m","dev-loop: "+t.name]);
+  // 同一次 Git 查询取实际 HEAD 和树（提交钩子可能改变暂存内容）。
+  const [commit,pinned]=gitText(cwd,["rev-parse","HEAD","HEAD^{tree}"]).split("\n");
   if (previous?.commit===commit && JSON.stringify(saved.map(p=>digest(readFileSync(p))))===JSON.stringify(previous.images.map(p=>digest(readFileSync(p)))))
     return confirm(commit,pinned);
   if ((!c.changed && !previous || previous?.tree===pinned && previous.commit!==commit) && base===baseOf(l,previous?.commit || c.sha))

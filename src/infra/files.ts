@@ -14,10 +14,12 @@ export const errorText = (error: unknown) => error instanceof Error ? error.mess
 export function atomicWrite(path: string, text: string | Buffer): void {
   const temp=path+"."+randomUUID()+".tmp";
   try {
-    mkdirSync(dirname(path),{recursive:true});
-    writeFileSync(temp,text);
+    try {writeFileSync(temp,text);} catch(e) {
+      if ((e as NodeJS.ErrnoException).code!=="ENOENT") throw e;
+      mkdirSync(dirname(path),{recursive:true});writeFileSync(temp,text);
+    }
     renameSync(temp,path);
-  }finally{rmSync(temp,{force:true});}
+  } catch (e) {rmSync(temp,{force:true});throw e;}
 }
 export const writeJson = (path: string, value: unknown) => atomicWrite(path, JSON.stringify(value, null, 2) + "\n");
 // 账本的 LF 才提交一帧；用 JSON 不可能产生的 NUL 废弃未提交尾帧，不改写历史字节。

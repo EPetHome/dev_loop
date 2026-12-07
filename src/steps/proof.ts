@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { privateCheckout } from "../infra/checkout.ts";
 import { inside, isObject, safeRelative } from "../infra/config.ts";
 import { atomicWrite, BusyError, digest, errorText, ifPresent, readJson, span, underLock, writeJson } from "../infra/files.ts";
-import { checkPin, git, gitBytes, historyEnv } from "../infra/git.ts";
+import { checkPin, git, gitBlobs, historyEnv } from "../infra/git.ts";
 import { InputError, observed, type Observation } from "../core/card.ts";
 import { boundReport, e2eResult, evidenceFile, planIn, requireReport, type Measurement, type ReportExit } from "../core/e2e.ts";
 import { batchResult, locked, type Check, type Hashes, type Task } from "../core/store.ts";
@@ -32,11 +32,13 @@ function extract(t: Task, p: Proof, commit: string, env: NodeJS.ProcessEnv) {
   const invalid = p.testFiles.find(path => !exact(path) || !dirs.some(d => path.startsWith(d+"/")));
   if (invalid) throw new Error((exact(invalid) ? "测试材料不在项目登记的测试目录内：" : "测试材料路径不合法或越界：")+invalid);
   const files = treeFiles(t.repo,commit,env,p.testFiles);
-  return p.testFiles.map(path => {
-    const obj = files.find(row => row.path === path);
+  const objects=p.testFiles.map(path=>{
+    const obj=files.find(row=>row.path===path);
     requireReport(obj && ["100644","100755"].includes(obj.mode),"交付中不存在此普通测试文件（不接受链接、目录或子模块）："+path);
-    const bytes = gitBytes(t.repo,["cat-file","blob",obj.oid],env); return {path,mode:obj.mode,sha256:digest(bytes),bytes};
+    return obj;
   });
+  const blobs=gitBlobs(t.repo,objects.map(obj=>obj.oid),env);
+  return objects.map(({path,mode,oid})=>{const bytes=blobs.get(oid)!;return {path,mode,sha256:digest(bytes),bytes};});
 }
 interface Pair {t:Task; p:Proof; binding:Binding; attempt:string; files:ReturnType<typeof extract>; env:NodeJS.ProcessEnv; signal:AbortSignal}
 function originalDir(path: string) {

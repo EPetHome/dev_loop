@@ -1,4 +1,4 @@
-import { test, type TestContext } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -38,14 +38,14 @@ exports.observe=()=>{
   console.log(JSON.stringify({cwd:process.cwd(),home:process.env.HOME,tmp:process.env.TMPDIR,dep:lock.dep,key}));
   return messages.length;
 };`;
-const cases = `const {test}=require('node:test'),assert=require('node:assert/strict'),{observe,lock}=require('./proof-fixture-helper.cjs');
+const caseProgram = `const {test}=require('node:test'),assert=require('node:assert/strict'),{observe,lock}=require('./proof-fixture-helper.cjs');
 test('原单重投',t=>{
   assert.equal(Boolean(lock.earlierFailure),false,'首次拒绝前置断言');
   const actual=observe(),expected=1;
   t.diagnostic('observation:'+JSON.stringify({actual,expected})); assert.equal(actual,expected,'原单重投');
 });
 test('未选中的其他用例',()=>{ assert.fail('不应执行'); });`;
-function project(t: TestContext, {old = "bug", dep = "old", earlierFailure = false, buildError = false, caseSource = cases}: {
+function project(t: TestContext, {old = "bug", dep = "old", earlierFailure = false, buildError = false, caseSource = caseProgram}: {
   old?: "bug" | "fixed"; dep?: string | null; earlierFailure?: boolean; buildError?: boolean; caseSource?: string;
 } = {}) {
   const f = fixture(t,{test:"true",config:{proofTestDirs:["test"],setup:"node src/build.cjs"}});
@@ -75,6 +75,9 @@ const getOutput = ({stdout}: {stdout: string}) => JSON.parse(stdout);
 const checks = (dir: string) => checksOf(dir).filter(c => c.step === "防复发证明");
 const batchCount = (p: string) => [...readText(p).matchAll(/<!-- dev-loop-proof:/g)].length;
 
+// 两个独立临时项目可以并行；每个证明的旧红、新绿仍走真实隔离检出。
+describe("隔离防复发证明",{concurrency:2},cases);
+function cases() {
 test("A8：实际原单重投及定向单元测试；两版隔离、开工快照、释放后仍绑定交付", async t => {
   const f = project(t);
   const task = await f.start([{...scene,before:f.oldCommit.slice(0,8)},unit]);
@@ -326,7 +329,7 @@ test("必修 3：未发布的归档串入其他步骤或结论时，不能写入
 
 test("本轮必修：总结果声明串项，不能用 A 的已证明证据给 B 补登记或复用", async t => {
   const testName = "另一个目标", testLabel = JSON.stringify(testName);
-  const f = project(t,{caseSource:cases+`\ntest(${testLabel},t=>{
+  const f = project(t,{caseSource:caseProgram+`\ntest(${testLabel},t=>{
   const actual=1,expected=1;
   t.diagnostic('observation:'+JSON.stringify({actual,expected})); assert.equal(actual,expected,${testLabel});
 });`});
@@ -403,3 +406,4 @@ test("证明只接受执行号；未交付拒绝，未声明不建证明目录�
   const raw = getJson(f.card); raw.tasks[0].proofs[0].before = "refs/heads/not-present"; write(f.card,JSON.stringify(raw));
   await assert.rejects(f.cli(["启动",f.card]),/Needed a single revision/); assert.deepEqual(readdirSync(f.root).filter(id=>id!=="start.lock"),[task.executionId]);
 });
+}

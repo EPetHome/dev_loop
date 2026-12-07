@@ -4,13 +4,14 @@ import { acceptanceOf, binding, evidence, mergedOf } from "./inputs.ts";
 import { maybe } from "../infra/files.ts";
 import { Ledger, hasLedger, type Entry, type Step } from "./store.ts";
 export const resets = ["答复","续跑","加轮","接受未验证"];
-export const waiting = (rows:Entry[], eligible:(r:Entry)=>unknown=r=>r.wait || r.type==="疑问")=>rows.findLast(r=>eligible(r) && !rows.some(e=>{
+export const closesWaiting=(r:Entry,e:Entry)=>{
   if (e.n<=r.n || e.type==="加轮" && e.by==="组长") return false;
   if (resets.includes(e.type)) return true;
-  if (r.type==="等本人" && (r.by==="组长" || r.by==="看门狗")) return e.type==="停";
+  if (r.type==="等本人" && r.by) return e.type==="停";
   return (r.wait==="需求疑问" || r.type==="疑问") && e.type==="窗口原话"
     || r.type==="疑问" && e.type==="组长发话" && e.closes===r.n;
-}));
+};
+export const waiting=(rows:Entry[],eligible:(r:Entry)=>unknown=r=>r.wait)=>rows.findLast(r=>eligible(r) && !rows.some(e=>closesWaiting(r,e)));
 const lastSettled=(rows:Entry[])=>rows.findLast(r=>r.type==="窗口" && r.status==="闲");
 export const windowSuspended=(rows:Entry[],settled=lastSettled(rows))=>settled?.aborted && !rows.some(r=>
   r.n>settled.n && ["答复","窗口原话","续跑"].includes(r.type));
@@ -31,6 +32,9 @@ export const windowCommands=[
   ["推送",["推送","合入、推送","合入并推送"],"未合入先合入，再推送到 origin/dev"]
 ] as const;
 export const windowStep=(text?:string)=>windowCommands.find(([,words])=>words.some(word=>word===text?.trim()))?.[0];
+export const windowReply=(r:Entry)=>r.type==="窗口原话" && !r.aborted && !windowStep(r.text);
+export const questionOf=(rows:Entry[],since=0)=>rows.findLast(r=>r.type==="疑问" && r.n>since && !rows.some(e=>e.n>r.n &&
+  (e.type==="答复" || windowReply(e) || e.type==="组长发话" && e.closes===r.n)));
 export const noticeType=(r:Entry)=>r.type==="合入" ? "合入送达" : "收尾送达";
 const siblings=(l:Ledger,ids:string[])=>ids.map(id=>maybe(()=>new Ledger(join(l.dir,"..",id))));
 export const batchPresent=(l:Ledger)=>siblings(l,l.open.batch || []).every(Boolean);
@@ -39,37 +43,41 @@ export function batchReady(l:Ledger) {
   const peers=siblings(l,before).flatMap(p=>p ? [state(p)] : []);
   // 已完成的手动收尾窗口仍可接收原话，但不占开发名额。
   return peers.filter(p=>p.done ? !p.complete && p.t.after.length>0 && p.windowLive : p.windowLive || !p.stop).length<(l.open.limit || 1)
-    && siblings(l,l.open.deps || []).every(p=>p && state(p).side("合入"));
+    && siblings(l,l.open.deps || []).every(p=>p && mergedOf(p));
 }
-export function state(l:Ledger, evaluate=true) {
+// 仅同一次锁内、未登记新交付时可复用已读取的绑定；worker 认领始终重读。
+export function state(l:Ledger, evaluate=true, snapshot?:{b:ReturnType<typeof binding>|undefined;live?:typeof alive}, live=snapshot?.live ?? alive) {
   const {rows,task:t,delivery}=l, commit=delivery?.commit, merged=mergedOf(l);
-  const b=!merged && evaluate && commit ? maybe(()=>binding(l,commit)) : undefined;
+  const b=!merged && evaluate && commit ? snapshot ? snapshot.b : maybe(()=>binding(l,commit)) : undefined;
   const proofs=b ? evidence(rows,b.sha,b.key,b.tree) : undefined, key=merged?.key || b?.key || "", sha=commit || t.baseCommit;
   const last=l.last("提交")?.n || 0;
+  const replaced=commit && rows.findLast(r=>["复测","评审"].includes(r.type) && r.result==="作废" && r.text===`新交付 ${commit} 到达`);
   const complete=rows.findLast(r=>r.type==="完成" && r.n>last && (!r.sha || r.sha===sha));
   const stop=projectedStop(l), ready=!!l.last("准备好"), window=rows.findLast(r=>r.type==="窗口" && r.status==="开"), windowEvent=l.last("窗口");
-  const windowLive=windowEvent?.status!=="断" && alive(window?.owner), busy=windowLive && windowEvent?.status==="忙";
+  const windowLive=windowEvent?.status!=="断" && live(window?.owner), busy=windowLive && windowEvent?.status==="忙";
   const settled=lastSettled(rows), suspended=windowSuspended(rows,settled);
   const accepted=acceptanceOf(rows,commit), receipt=rows.findLast(r=>r.type==="收货" && r.sha===commit && r.result==="成功" && r.value?.reused);
-  const lastReceipt=Math.max(last,receipt?.n || 0), isQuestion=(r:Entry)=>r.type==="疑问" && r.n>(merged?.n || 0);
-  const question=t.config.lead ? rows.findLast(r=>isQuestion(r) && !rows.some(e=>e.n>r.n && (
-    e.type==="答复" || e.type==="窗口原话" && !windowStep(e.text) || e.type==="组长发话" && e.closes===r.n))) : waiting(rows,isQuestion);
+  const lastReceipt=Math.max(last,receipt?.n || 0);
+  const question=t.config.lead ? questionOf(rows,merged?.n) : waiting(rows,r=>r.type==="疑问" && r.n>(merged?.n || 0));
   const questionReady=question && !busy && !suspended && question.n>lastReceipt;
   const waitRow=waiting(rows,r=>{
     if (r.type==="疑问") return !t.config.lead && questionReady && r===question;
     if (r.type==="等本人" && !r.by && r.wait==="需求疑问" && !r.step && r.ref!==undefined) return !t.config.lead && questionReady && r.ref===question.n;
-    return r.wait && (!merged || r.n>merged.n && r.type!=="发回" && (!r.step || ["部署","推送","释放","退回"].includes(r.step)));
+    return r.wait && (r.type==="等本人" && r.by || !merged || r.n>merged.n && r.type!=="发回" && (!r.step || ["部署","推送","释放","退回"].includes(r.step)));
   });
   const wait=waitRow?.type==="疑问" ? {...waitRow,wait:"需求疑问" as const} : waitRow;
   const deliveries=rows.filter(r=>r.type==="送达"), sent=deliveries.filter(r=>r.ref===window?.n), sentIds=new Set(sent.flatMap(r=>r.sent || []));
   // 收货不能吞掉仍未进窗或尚未处理的答复；只认送达后同一窗口的正常停下。
   const answerHandled=(id:number)=>deliveries.some(d=>d.sent?.includes(id) && rows.some(r=>
     r.n>d.n && r.type==="窗口" && r.ref===d.ref && r.status==="闲" && r.ending==="stop"));
-  const todo=rows.filter(r=>r.todo && (!merged || r.type==="答复" && r.n>merged.n) && r.n>(accepted?.n || 0)
+  const voided=new Set(rows.filter(r=>r.type==="发回作废").map(r=>r.ref));
+  const todo=rows.filter(r=>r.todo && !r.notice && !voided.has(r.n) && (!merged || r.type==="答复" && r.n>merged.n) && r.n>(accepted?.n || 0)
     && (r.type==="答复" ? r.n>lastReceipt || !answerHandled(r.n) : r.n>last));
-  const undelivered=todo.filter(r=>!sentIds.has(r.n)), pending=pendingStarts(l), starts=pending.filter(r=>r.step!=="组长");
-  const running=starts.find(r=>r.step!=="收货" && (r.step==="合入" && r.intent || alive(r.owner))),
-    leadRunning=pending.find(r=>r.step==="组长" && alive(r.owner));
+  const deliveredIds=new Set(deliveries.flatMap(r=>r.sent || []));
+  const undelivered=[...todo.filter(r=>!sentIds.has(r.n)),...rows.filter(r=>r.notice && r.todo && !deliveredIds.has(r.n))].sort((a,b)=>a.n-b.n);
+  const pending=pendingStarts(l), starts=pending.filter(r=>r.step!=="组长");
+  const running=starts.find(r=>r.step!=="收货" && (r.step==="合入" && r.intent || live(r.owner))),
+    leadRunning=pending.find(r=>r.step==="组长" && live(r.owner));
   const finishFrom=complete || merged;
   const intents=rows.filter(r=>finishFrom && r.n>finishFrom.n && r.sha===sha && ["合入意图","部署意图","推送意图"].includes(r.type));
   const results=rows.filter(r=>r.sha===sha && (r.type==="没部署" || windowCommands.some(([step])=>r.type===step)
@@ -79,27 +87,19 @@ export function state(l:Ledger, evaluate=true) {
   const queuedIn=(lead:boolean)=>{
     const schedule=rows.findLast(r=>r.type==="调度" && r.owner && (r.step==="组长")===lead);
     return schedule && !rows.some(r=>r.type==="开始" && r.source===schedule.n
-      || r.type===schedule.step && r.intent && r.ref===schedule.n) && alive(schedule.owner) ? schedule : undefined;
+      || r.type===schedule.step && r.intent && r.ref===schedule.n) && live(schedule.owner) ? schedule : undefined;
   };
   const queued=queuedIn(false), leadQueued=queuedIn(true);
   const side=(step:string)=>step==="合入" ? merged : rows.findLast(r=>r.type===step && r.sha===sha && success(r)
     && (merged || r.key===key || step==="释放"));
-  const returned=(step:Step)=>rows.filter(r=>r.type==="发回" && r.step===step && r.count===1);
+  const returned=(step:Step)=>rows.filter(r=>r.type==="发回" && r.step===step && r.count===1 && !voided.has(r.n));
   const levels={复测:t.limits.测试,评审:t.limits.开发评审,部署:t.limits.部署},
     allowance=(step:keyof typeof levels)=>levels[step].maxRepairs+rows.filter(r=>
       r.level===step && (r.type==="加轮" || r.type==="答复" && r.stopGuard)).reduce((n,r)=>n+(r.count || 0),0);
   const done=Boolean(merged || proofs?.verified
     || !t.after.length && proofs?.test?.check?.result==="没验证" && proofs.review?.check?.result==="通过" && !proofs.review.blocker)
     && t.after.every(step=>side(step)) && (!t.after.length || !!side("释放"));
-  return {t,rows,delivery,sha,key,b,proofs,merged,ready,wait,question,stop,window,windowEvent,windowLive,busy,settled,suspended,lastReceipt,
+  return {t,rows,delivery,sha,key,b,live,proofs,merged,ready,wait,question,stop,window,windowEvent,windowLive,busy,settled,suspended,lastReceipt,replaced,
     todo,undelivered,sent,starts,running,queued,leadRunning,leadQueued,side,returned,allowance,done,last,complete,finishFrom,intents,results,notices};
 }
 export type CardState = ReturnType<typeof state>;
-export const returnedMessage=(s:CardState,step:"复测"|"评审"|"部署",raw:string)=>{
-  const rounds=s.returned(step), items=(r:Entry)=>r.value?.items as string[] || [];
-  const buckets=rounds.flatMap(r=>items(r).map(text=>text.match(/([^\s:：`]+):\d+/)?.[1])).filter(Boolean);
-  const repeated=[...new Set(buckets.filter((f,i)=>buckets.indexOf(f)!==i))];
-  return `${step}已用 ${rounds.length+1}/${s.allowance(step)} 轮。\n${raw}\n收敛趋势：${
-    rounds.map(r=>items(r).length).concat(step==="评审" ? s.proofs?.review?.value?.items?.length || 0 : 0).join(" → ")
-  } 条必修；跨轮反复涉及：${repeated.join("、") || "未见同文件集中"}（同类问题见逐轮必修原文）。`;
-};

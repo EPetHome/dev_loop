@@ -51,7 +51,11 @@ export const fixtureProcesses = (base: string) => scope(base, processTable());
 
 function kill(pid: number) {
   try { process.kill(pid, "SIGKILL"); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e; }
+  catch (e) {
+    const {code}=e as NodeJS.ErrnoException;
+    // macOS 进程组在扫描与发信号间全退出时可能返回 EPERM；下一轮重新核对归属，仍存活则最终报残留。
+    if (code!=="ESRCH" && !(pid<0 && process.platform==="darwin" && code==="EPERM")) throw e;
+  }
 }
 
 export async function stopFixtureProcesses(base: string) {

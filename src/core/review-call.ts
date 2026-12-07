@@ -68,6 +68,17 @@ function contextError(dir: string, id: string) {
     if (end?.stopReason === "error" && typeof end.errorMessage === "string" && overflow.test(end.errorMessage)) return {raw: end.errorMessage, path};
   } catch {} // 未写出可读会话时，按调用结果走普通重试。
 }
+export async function executeRecheck(t:Task,round:number,action:number,input:string,timeoutMs:number) {
+  const session=randomUUID(), dir=join(t.dir,"review-sessions",session), path=join(t.dir,`review-recheck-${action}.md`);
+  const log=join(t.dir,`review-recheck-${action}-result.md`), cmd=t.config.reviewerCmd;
+  mkdirSync(dir,{recursive:true}); atomicWrite(path,input);
+  const args=cmd ? [String(round),path,session] : piReviewArgs(t.config,session,dir,path,join(APP_ROOT,"src/core/recheck-prompt.md"));
+  const result=await run(t,cmd ? resolve(t.worktree,cmd) : piReviewer(),args,timeoutMs,undefined,{
+    LOOP_REVIEW_SESSION_DIR:dir,LOOP_REVIEW_IMAGES:"[]"
+  });
+  atomicWrite(log,result.output);
+  return {reply:result.stdout,error:contextError(dir,session)?.raw || (result.code || result.killed ? result.output || "复核调用失败或超时" : undefined),evidence:[path,log]};
+}
 export async function executeStaticReview(t:Task,sha:string,round:number,attempt:number,input:string,images:string[],timeoutMs:number,knownRuleIds?: ReadonlySet<string>) {
   const evidence:string[]=[], deadline=Date.now()+timeoutMs, cmd=t.config.reviewerCmd;
   const save=(name:string,text:string)=>{const path=join(t.dir,name); atomicWrite(path,text); evidence.push(path); return path;};

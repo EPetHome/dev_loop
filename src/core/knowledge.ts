@@ -4,7 +4,7 @@ import { isUtf8 } from "node:buffer";
 import { APP_ROOT } from "../infra/paths.ts";
 import { isObject, safeRelative } from "../infra/config.ts";
 import { digest, maybe } from "../infra/files.ts";
-import { git, gitBytes, gitTry, historicalFile, historyEnv } from "../infra/git.ts";
+import { git, gitBlobs, gitBytes, gitTry, historicalFile, historyEnv } from "../infra/git.ts";
 import { localLink, markdownLinks } from "../infra/markdown.ts";
 import { profilePath, worktreeProfileFile } from "./card.ts";
 import { activeRule, belongsTo, byId, hitsPath, isCardPath, isTopicPath, parseKnowledgeCard, retiredRule, trialRule, type KnowledgeCard } from "./knowledge-format.ts";
@@ -133,9 +133,8 @@ function saveSnapshot(root: string, files: Map<string,Buffer>) {
 export const readCommonKnowledge = () => diskFiles(commonKnowledge);
 export const snapshotCommon = (dir: string, files: Map<string,Buffer>) => saveSnapshot(join(dir,"knowledge/common"),files);
 export function snapshotProject(t: Task, commit: string) {
-  const env = historyEnv(), files = new Map<string,Buffer>();
-  for (const [path,blob] of knowledgeBlobs(t.repo,commit,env)) files.set(path,gitBytes(t.repo,["cat-file","blob",blob],env));
-  return saveSnapshot(join(t.dir,"knowledge/project"),files);
+  const env=historyEnv(), entries=knowledgeBlobs(t.repo,commit,env), blobs=gitBlobs(t.repo,[...entries.values()],env);
+  return saveSnapshot(join(t.dir,"knowledge/project"),new Map([...entries].map(([path,oid])=>[path,blobs.get(oid)!])));
 }
 
 function indexedTopics(index: string, files: Map<string,Buffer>) {

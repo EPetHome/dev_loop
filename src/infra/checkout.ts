@@ -42,7 +42,7 @@ export async function privateCheckout<T>(repo: string, commit: string, excluded:
   run: (cwd: string) => Promise<T>, warning?: (text: string) => void) {
   const root = privateScratch([repo,...excluded]), cwd = join(root,"src");
   try {
-    const format = gitText(repo,["rev-parse","--show-object-format"],env);
+    const format=/^[a-f0-9]{40}$/.test(commit) ? "sha1" : /^[a-f0-9]{64}$/.test(commit) ? "sha256" : gitText(repo,["rev-parse","--show-object-format"],env);
     gitText(root,["init","--template=","--object-format="+format,cwd],env);
     gitText(cwd,["fetch","--no-tags","--no-recurse-submodules","--no-write-fetch-head","--no-auto-maintenance","--",repo,commit],
       {...env,GIT_ALLOW_PROTOCOL:"file"});

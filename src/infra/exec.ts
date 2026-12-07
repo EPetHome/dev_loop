@@ -5,6 +5,15 @@ let ownStart = ""; // 只缓存本进程；外部 PID 可能复用。
 function ps(pid: number, field: string) { try { return execFileSync("ps",["-p",String(pid),"-o",field+"="],{encoding:"utf8"}).trim(); } catch { return ""; } }
 export const identity = (pid = process.pid): Identity => ({pid,startedAt:pid === process.pid ? (ownStart ||= ps(pid,"lstart")) : ps(pid,"lstart")});
 export const alive = (p?: Identity | null) => Boolean(p?.pid && p.startedAt && identity(p.pid).startedAt === p.startedAt);
+// 供一次账本观察的多个投影复用；发信号和 worker 认领仍独立核对身份。
+export function ownerProbe() {
+  const observed=new Map<number,string>();
+  return (p?:Identity|null) => {
+    if (!p?.pid || !p.startedAt) return false;
+    if (!observed.has(p.pid)) observed.set(p.pid,identity(p.pid).startedAt);
+    return observed.get(p.pid)===p.startedAt;
+  };
+}
 export function signalProcess(p?: Identity | null, group = false): void {
   if (!p || p.pid===process.pid || !alive(p)) return; try {process.kill(group?-p.pid:p.pid,"SIGKILL");} catch (e) { // macOS 僵尸进程组可能返回 EPERM。
     const {code} = e as NodeJS.ErrnoException; if (code !== "ESRCH" && !(code === "EPERM" && ps(p.pid,"stat").startsWith("Z"))) throw e;

@@ -5,11 +5,13 @@ import { atomicWrite, digest, errorText, maybe, readText } from "../infra/files.
 import { APP_ROOT } from "../infra/paths.ts";
 import { isObject, roundLevels, type LeadConfig, type RoundLevel } from "../infra/config.ts";
 import { locked, type Entry, type Ledger, type LeadAction, type LeadQuote, type Outcome } from "./store.ts";
-import { batchPresent, batchReady, pendingStarts, state, success, windowStep, type CardState } from "./state.ts";
+import { batchPresent, batchReady, pendingStarts, state, success, windowReply, type CardState } from "./state.ts";
 import { inputPath, inputsByHash, saveInputs } from "./input-store.ts";
 import { requireGate } from "./inputs.ts";
 import { overflow, piReviewer } from "./review-call.ts";
 import { testLogSummary } from "./test-summary.ts";
+import { cancelCheck } from "./run.ts";
+import { buildRecheckInput, rootReview } from "./recheck.ts";
 
 export const leadTools = {
   lead_say:"发话", lead_rerun:"重跑", lead_cancel:"取消", lead_recheck:"复核", lead_receive:"收货",
@@ -148,33 +150,27 @@ function checkedQuote(l:Ledger,q:LeadQuote):LeadQuote {
   }
   throw new Error("引用必须是开工冻结任务单或已登记答复里的整句原文");
 }
-const blockerOf=(s:CardState)=>{
+export const blockerOf=(s:CardState)=>{
   const r=s.proofs?.review;
-  return r?.blocker && !s.rows.some(e=>e.n>r.n && (e.type==="答复" || e.type==="窗口原话" && !windowStep(e.text) ||
+  return r?.blocker && !s.rows.some(e=>e.n>r.n && (e.type==="答复" || windowReply(e) ||
     e.type==="评审" && e.sha===r.sha && e.key===r.key && e.value?.recheck?.of===r.n && e.value.recheck.removed?.includes(0))) ? r : undefined;
 };
 export function recheckReady(l:Ledger,action:Pick<Entry,"sha"|"params">,s=state(l)) {
   const r=s.proofs?.review, c=r?.check, p=action.params;
   if (!c || r.n!==p?.review || action.sha!==scene(l) || s.b?.key!==r.key) return false;
-  if (!p.items?.length || !p.items.every((n:number)=>n===0 ? !!r.blocker :
-      !!r.value?.items?.[r.value?.itemNumbers?.indexOf(n)]) || !p.answers?.every((n:number)=>rowAt(l,n)?.type==="答复")) return false;
-  const read=(hash:string)=>{
-    const raw=inputsByHash(l.dir,hash);return raw ? raw.replace(/\r?\n$/,"").split(/\r?\n/) : [];
-  };
-  return maybe(()=>{
-    const acceptance=p.acceptance.length || p.ranges.some((g:any)=>g.file==="验收") ? read(c.acceptanceHash) : [];
-    const prompt=p.ranges.some((g:any)=>g.file==="任务单") ? read(c.promptHash) : [];
-    const ids=new Set(acceptance.map(line=>/^\s*(?:[-*]\s+)?([A-Za-z]*\d+)(?=$|[.、)）:：\s])/.exec(line)?.[1]));
-    return p.acceptance.every((id:string)=>ids.has(id)) && p.ranges.every(({file,from,to}:any)=>
-      from>=1 && from<=to && to<=(file==="任务单" ? prompt : acceptance).length);
-  })===true;
+  return maybe(()=>recheckInput(l,r,p))!==undefined;
+}
+export function recheckInput(l:Ledger,review:Entry,p:Entry["params"]) {
+  const c=review.check!, files=new Set<string>();
+  if (p.acceptance.length || p.ranges.some((g:any)=>g.file==="验收")) files.add(c.acceptanceHash);
+  if (p.ranges.some((g:any)=>g.file==="任务单")) files.add(c.promptHash);
+  return buildRecheckInput({review,rows:l.rows,originals:new Map([...files].map(hash=>[hash,inputsByHash(l.dir,hash)]))},p);
 }
 
 const deployResult=(r:Entry)=>r.type==="部署" && !r.repair;
 const deployAction=(r:Entry)=>leadDecision(r) && r.action==="收尾" && r.params?.step==="部署";
-const rounds=(s:CardState,level:RoundLevel)=>s.returned(level).filter(r=>!s.rows.some(e=>e.type==="发回作废" && e.ref===r.n));
 export function used(s:CardState,level:RoundLevel) {
-  if (level!=="部署") return rounds(s,level).length;
+  if (level!=="部署") return s.returned(level).length;
   let n=0; const failed=new Set<string|undefined>();
   for (const r of s.rows) {
     if (deployResult(r)) {if (r.kind || r.result==="失败") failed.add(r.sha); else failed.delete(r.sha);}
@@ -187,7 +183,7 @@ const failedDeployment=(s:CardState)=>{
   const r=s.rows.findLast(r=>deployResult(r) && r.sha===s.sha);
   return r && (r.kind || r.result==="失败") ? r : undefined;
 };
-const exhausted=(s:CardState,level:RoundLevel)=>{
+export const exhausted=(s:CardState,level:RoundLevel)=>{
   if (used(s,level)<s.allowance(level)) return false;
   if (level!=="部署") return true;
   const failure=failedDeployment(s);
@@ -200,7 +196,7 @@ const latest=(s:CardState,step:string)=>s.rows.findLast(r=>!r.repair && (r.type=
 const retestRetry=(r?:Entry)=>r?.kind==="超时" ? "超时" : r?.check?.result==="失败" && (!r.kind || r.kind==="产品") ? "失败" : undefined;
 const rerunError=(s:CardState,step:string)=>{
   const last=latest(s,step);
-  if (step==="评审" && [s.proofs?.review,last].some(r=>["通过","必修"].includes(r?.check?.result || r?.result || ""))) return "评审已有结论";
+  if (step==="评审" && [s.proofs?.review,last].some(r=>["通过","必修"].includes(r?.check?.result || r?.result || "") && (!r?.blocker || blockerOf(s)))) return "评审已有结论";
   if (s.running?.step===step || s.queued?.step===step) return step+"正在跑或排队";
   if (!last || success(last)) return step+"没有未完成的尝试";
   if (step==="复测" && last.kind==="产品" && last.text?.startsWith("同一提交复测重跑仍超时")) return "同一交付的超时复测只可重跑一次";
@@ -275,10 +271,7 @@ export function leadAction(dir:string,wake:number,action:string,params:unknown,n
         }
         case "收尾": {const error=finishError(l,s,p.step); if (error) return reject(error); break;}
       }
-      if (cancel) {
-        for (const r of l.rows.filter(r=>r.type==="子进程" && r.ref===cancel!.n)) signalProcess(r.owner,true);
-        signalProcess(cancel.owner);
-      }
+      if (cancel) cancelCheck(l,cancel);
       const row=l.add({ref:wake,sha:p.sha,reason:p.reason,events:p.for,for:p.for,by:"组长",action:name,params:p,...data},now);
       return {accepted:true,row:row.n,message:`已受理 #${row.n}`};
     } catch(e) {return reject(errorText(e));}
@@ -291,8 +284,11 @@ function repeated(perRound:string[][]) {
   return [...common];
 }
 export function signals(s:CardState,level:RoundLevel) {
-  const reviewRows=rounds(s,"评审").map(r=>s.rows.find(e=>e.n===r.ref) || r), current=s.proofs?.review;
-  if (current && !reviewRows.includes(current)) reviewRows.push(current);
+  const reviewRows=s.returned("评审").map(r=>s.rows.find(e=>e.n===r.ref) || r), current=s.proofs?.review;
+  if (current) {
+    const root=rootReview(s.rows,current).n, i=reviewRows.findIndex(r=>rootReview(s.rows,r).n===root);
+    if (i===-1) reviewRows.push(current); else reviewRows[i]=current;
+  }
   const review=reviewRows.map((r,i)=>{
     const items:string[]=r.value?.items || [], next=reviewRows[i+1];
     const objection=s.rows.findLast(e=>e.n>r.n && (!next || e.n<next.n) && (e.type==="疑问" || e.type==="窗口" && e.status==="闲") && e.text);
@@ -436,8 +432,8 @@ export function leadOutcome(l:Ledger,j:Entry,{result,error,log,value}:Awaited<Re
   return {result:result.killed ? "超时" : overflow.test(raw) ? "换会话" : accepted ? "完成" : result.code || apiError.test(raw) ? "调用失败" : "空转",
     text:raw.slice(-1500) || undefined,value:{...value,log}};
 }
-export function recoverLead(l:Ledger,now:number) {
-  for (const j of pendingStarts(l).filter(r=>r.step==="组长" && !alive(r.owner))) {
+export function recoverLead(l:Ledger,now:number,live=alive) {
+  for (const j of pendingStarts(l).filter(r=>r.step==="组长" && !live(r.owner))) {
     for (const child of l.rows.filter(r=>r.type==="子进程" && r.ref===j.n)) signalProcess(child.owner,true);
     l.add({type:"组长",step:"组长",ref:j.n,sha:j.sha,result:"超时",text:"组长进程已退出，未留下结论",value:{session:j.session,
       durationMs:Math.max(0,Math.min(now-Date.parse(j.at),l.task.config.lead!.timeoutMin*minute))}},now);

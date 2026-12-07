@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { fixture, ROOT, write, deliver, settle, getJson } from "./helpers.ts";
+import { fixture, fakeLeadActions, ROOT, write, deliver, settle, getJson } from "./helpers.ts";
 import { e2eResult, planE2e } from "../src/core/e2e.ts";
 import { gitText } from "../src/infra/git.ts";
 import { binding } from "../src/core/inputs.ts";
@@ -13,7 +13,7 @@ import type { Scenario } from "../src/core/card.ts";
 import { execFileSync } from "node:child_process";
 const scenarios:Scenario[]=[{id:"S4",checks:["启动请求",{id:"同一任务完成通知",expected:1},"重启不再通知"],dependencies:["fake notifier"]},{id:"S3",checks:["原单重投"]}];
 function project(t:any,list=scenarios) {
-  const f=fixture(t,{config:{retry:{times:0}},card:{tasks:[{name:"task",prompt:"prompt.md",scope:["src/**"],test:"node user-check.cjs",e2e:list}]}});
+  const f=fixture(t,{card:{tasks:[{name:"task",prompt:"prompt.md",scope:["src/**"],test:"node user-check.cjs",e2e:list}]}});
   write(join(f.repo,"user-check.cjs"),readFileSync(join(ROOT,"test/e2e-fixture.cjs")));f.git("add","user-check.cjs");f.git("commit","-m","fixture E2E");return f;
 }
 test("E2E · 累计改名两端、删除、常跑；编号、证据和报告绑定收货提交",async t=>{
@@ -28,10 +28,11 @@ test("E2E · 累计改名两端、删除、常跑；编号、证据和报告绑�
 });
 
 test("E2E · 退出 75 与绑定的外部探测一致才是环境缺项；不造通过",async t=>{
-  const f=project(t), x=await f.prepare();write(join(x.worktree,"src/app.txt"),"new\n");const {commit}=deliver(x.dir);
-  write(join(x.dir,"mode"),"env");const l=await f.pump(x.dir,l=>!!state(l).wait);assert.equal(l.last("复测")?.check?.result,"环境未验证");
-  assert.equal(state(l).wait?.wait,"环境修不好");assert(!l.last("评审"));assert.equal(state(l).returned("复测").length,0);
-  await assert.rejects(f.call(["合入",x.executionId]));write(join(x.dir,"mode"),"pass");await f.call(["续跑",x.executionId]);
+  const f=project(t);fakeLeadActions(f,`if(has('工具失败')) {while(fs.readFileSync(dir+'/mode','utf8')==='env') await new Promise(ok=>setTimeout(ok,20));act('重跑',{step:'复测',sha:wake.sha});} else later();`);
+  const x=await f.prepare();write(join(x.worktree,"src/app.txt"),"new\n");const {commit}=deliver(x.dir);
+  write(join(x.dir,"mode"),"env");const l=await f.pump(x.dir,l=>l.rows.some(r=>r.event==="工具失败"));assert.equal(l.last("复测")?.check?.result,"环境未验证");
+  assert.equal(state(l).wait,undefined);assert(!l.last("评审"));assert.equal(state(l).returned("复测").length,0);
+  await assert.rejects(f.call(["合入",x.executionId]));write(join(x.dir,"mode"),"pass");
   const done=await f.pump(x.dir,c=>!!c.last("完成"));assert.equal(done.last("评审")!.sha,commit);
 });
 

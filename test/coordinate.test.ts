@@ -1,4 +1,4 @@
-import test, {type TestContext} from "node:test";
+import test, {after,type TestContext} from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,9 +6,16 @@ import { dirname, join, resolve } from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { coordinate } from "../tools/coordinate.ts";
+import { configureFixtureHost } from "./fixture-host.ts";
 import { day, days, hash, json } from "../tools/coordination/files.ts";
 import { applyPlan, locked, planId, type Change, type Plan } from "../tools/coordination/write-plan.ts";
 
+configureFixtureHost();
+if (!process.env.NODE_COMPILE_CACHE && process.env.NODE_DISABLE_COMPILE_CACHE!=="1") {
+  const cache=mkdtempSync(join(tmpdir(),"dev-loop-compile-"));
+  process.env.NODE_COMPILE_CACHE=cache;
+  after(()=>rmSync(cache,{recursive:true,force:true}));
+}
 const now = Date.parse("2026-11-26T12:00:00Z"), at = (t: number) => new Date(t).toISOString();
 const before = "1".repeat(40), commit = "2".repeat(40), merged = "3".repeat(40);
 const prompt = "## 验收标准\nA1. 操作：重新投递。预期：任务启动。\n";

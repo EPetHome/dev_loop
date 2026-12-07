@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { registerPi } from "../src/hosts/pi.ts";
 import { jsonLines } from "../src/infra/files.ts";
@@ -13,6 +13,7 @@ export function fakeWindow() {
       notify:(content:string)=>appendFileSync(join(dir,"inbox.jsonl"),JSON.stringify({pid:process.pid,content})+"\n")},
     sessionManager:{getBranch:()=>assistant ? [...transcript,{message:assistant}] : transcript,getSessionId:()=>id,getSessionFile:()=>file}};
   const emit=(name:string,event?:any)=>handlers.get(name)?.(event,ctx);
+  let refresh:(()=>void)|undefined;
   registerPi({on:(name,fn)=>{handlers.set(name,fn);},sendMessage:(message,{triggerTurn})=>{
     appendFileSync(join(dir,"inbox.jsonl"),JSON.stringify({pid:process.pid,...message,triggerTurn})+"\n");
     if (triggerTurn) {idle=false;setImmediate(()=>emit("agent_start"));}
@@ -20,9 +21,9 @@ export function fakeWindow() {
       const entry={type:"custom_message",...message};
       appendFileSync(file,JSON.stringify(entry)+"\n");transcript.push(entry);
     }
-  }});
+  }},{every:((cb:()=>void)=>{refresh=cb; return setInterval(cb,400);}) as typeof setInterval});
   emit("session_start"); let read=0;
-  setInterval(()=>{
+  const control=()=>{
     const rows=jsonLines<any>(join(dir,"window-control.jsonl"));
     for (const x of rows.slice(read)) if (x.pid===process.pid) {
       if (x.type==="turn") {idle=false;emit("agent_start");}
@@ -39,5 +40,12 @@ export function fakeWindow() {
       appendFileSync(join(dir,"window-control-ack.jsonl"),JSON.stringify({id:x.id})+"\n");
     }
     read=rows.length;
-  },10);
+  };
+  // 真窗口进程、扩展和通知不变；夹具响应文件变动，不空转频繁查 Git / PID。
+  watch(dir,(_event,file)=>{
+    if (file==="window-control.jsonl") control();
+    if (file==="ledger.jsonl") refresh?.();
+  });
+  control();refresh?.();
+  setInterval(control,250).unref();
 }

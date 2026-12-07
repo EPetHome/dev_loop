@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { InputError, type Card, type Proof } from "./card.ts";
 import type { StartGuard } from "./start-guard.ts";
 import { inside, type Config, type RoundLevel } from "../infra/config.ts";
-import { appendJson, ledgerLines, readJson, ifPresent, iso, type span, withLock } from "../infra/files.ts";
+import { appendJson, jsonLines, ledgerLines, readJson, ifPresent, iso, maybe, type span, withLock } from "../infra/files.ts";
 import { tree } from "../infra/git.ts";
 import { tasksRoot } from "../infra/paths.ts";
 import type { Identity } from "../infra/exec.ts";
@@ -30,7 +30,7 @@ export interface Hashes { promptHash:string; acceptanceHash:string; e2eHash?:str
 export interface Check extends Hashes, ReturnType<typeof span> {
   commit:string; tree:string; step:string; result:string; evidence:string[]; detail?:string; attempt?:string; unit?:string; missingScenarios?:string[];
 }
-export type Step = "准备"|"开窗口"|"收货"|"复测"|"评审"|"分诊"|"合入"|"部署"|"推送"|"释放"|"放弃"|"陪跑"|"退回"|"组长";
+export type Step = "准备"|"开窗口"|"收货"|"复测"|"评审"|"合入"|"部署"|"推送"|"释放"|"放弃"|"陪跑"|"退回"|"组长";
 export type LeadAction = "发话"|"重跑"|"取消"|"复核"|"收货"|"加轮"|"重开会话"|"稍后"|"上报"|"收尾";
 export interface LeadQuote { source:"任务单"|"答复"; ref:number; text:string; hash?:string }
 export type Kind = "重试"|"超时"|"产品"|"冲突"|"未知"|"环境"|"疑问";
@@ -38,14 +38,14 @@ export type Wait = "需求疑问"|"轮数用完"|"开发推不动"|"环境修不
 export interface Receipt {commit:string; tree:string; note:string; at:string; images:string[]}
 export interface Job {
   step:Step; sha:string; key:string; retry?:boolean; source?:number; devBefore?:string;
-  note?:string; images?:string[]; file?:string; auto?:boolean; target?:string; repair?:number; intent?:number
+  note?:string; images?:string[]; file?:string; auto?:boolean; target?:string; repair?:number; intent?:number; fresh?:boolean; recheck?:number
 }
 export interface Outcome { result:string; kind?:Kind; text?:string; check?:Check; value?:any; flaky?:string; blocker?:string; baseFiles?:Record<string,string> }
 export interface Entry extends Partial<Job>, Partial<Outcome> {
   type:string; n:number; at:string; ref?:number; owner?:Identity; todo?:string; wait?:Wait; rule?:number; status?:string;
   sent?:number[]; ending?:string; aborted?:boolean; context?:number; error?:string; level?:RoundLevel; count?:number;
   event?:string; events?:number[]; action?:LeadAction; params?:any; reason?:string; for?:number[]; by?:string;
-  closes?:number; quotes?:LeadQuote[]; signal?:string; until?:number; wake?:number; session?:number; promptHash?:string; rows?:number[];
+  closes?:number; quotes?:LeadQuote[]; signal?:string; until?:number; wake?:number; session?:number; promptHash?:string; rows?:number[]; notice?:boolean;
   task?:Task; batch?:string[]; deps?:string[]; limit?:number; instruction?:string; stopGuard?:string; resumeStop?:number; proof?:Hashes; boundTree?:string;
   channel?:"dev-hook"|"review-auto";
 }
@@ -74,6 +74,11 @@ export class Ledger {
 export const locked = <T>(dir:string,fn:(l:Ledger)=>T,wait=2000) => withLock(cardLock(dir),()=>fn(new Ledger(dir)),wait);
 export const taskOf = (dir:string):Task => hasLedger(dir) ? new Ledger(dir).task : readJson(join(dir,"task.json"));
 export const checksOf=(dir:string)=>new Ledger(dir).checks;
+export function legacyStatus(dir:string) {
+  const s=readJson<any>(join(dir,"status.json"));
+  s.loop.answerCount=maybe(()=>jsonLines(join(dir,"answers.jsonl")).length) || 0;
+  return s;
+}
 export const allTasks = (root=tasksRoot()) => (ifPresent(()=>readdirSync(root,{withFileTypes:true})) || []).flatMap(e=>{
   const dir=join(root,e.name); return e.isDirectory() && !e.name.startsWith(".") && (hasLedger(dir) || existsSync(join(dir,"task.json"))) ? [dir] : [];
 });

@@ -3,15 +3,16 @@ import { dirname, join, resolve } from "node:path";
 import { APP_ROOT } from "../infra/paths.ts";
 import { inside } from "../infra/config.ts";
 import { digest, readJson, readText } from "../infra/files.ts";
-import { gitText, isAncestor, tree } from "../infra/git.ts";
+import { gitText, tree } from "../infra/git.ts";
 import { parseE2e, InputError, type Scenario } from "./card.ts";
 import type { Entry, Ledger, Task } from "./store.ts";
 export const reviewPrompt = join(APP_ROOT,"src/core/review-prompt.md");
 export const devRef = "refs/heads/dev";
 export function baseOf(l:Ledger,sha:string) {
   const repo=l.task.repo, before=l.rows.findLast(r=>r.type==="开始" && r.step==="合入" && r.sha===sha && r.devBefore)?.devBefore;
-  const target=before && isAncestor(repo,sha,devRef) ? before : devRef; // 自己合入后仍核对当时的合并基点。
-  return gitText(repo,["merge-base",sha,target]);
+  const base=gitText(repo,["merge-base",sha,devRef]);
+  // merge-base 等于该提交时，dev 已包含该提交；仍核对合入前的基点。
+  return before && base===sha ? gitText(repo,["merge-base",sha,before]) : base;
 }
 export function fileHashes(root:string,paths:string[]) {
   const files:Record<string,string>=Object.create(null);
@@ -69,10 +70,11 @@ export function mergedBinding(l:Ledger,sha:string,merge=mergedOf(l,sha)) {
   return {sha,key:merge.key || "",tree:merge.check?.tree || l.delivery!.tree,
     hashes:{promptHash,acceptanceHash,e2eHash},unverified:merge.value?.unverified===true};
 }
-export function requireGate(l:Ledger,sha:string) {
+export function requireGate(l:Ledger,sha:string,claim?:Pick<ReturnType<typeof binding>,"sha"|"key"|"tree"|"hashes">) {
   if (!l.delivery || l.delivery.commit!==sha) throw new InputError("版本不是最后一次收货提交");
   // 已合入版本的收尾核对原放行绑定，不再读取当前检查输入。
-  const merge=mergedOf(l,sha), b=mergedBinding(l,sha,merge) || binding(l,sha);
+  // claim 只供同一认领锁内的证据核对；产生线上副作用的工具仍自行读取。
+  const merge=mergedOf(l,sha), b=mergedBinding(l,sha,merge) || (claim?.sha===sha ? claim : binding(l,sha));
   const {verified,accepted}=evidence(merge ? l.rows.slice(0,l.rows.indexOf(merge)) : l.rows,sha,b.key,b.tree);
   if (!verified && !accepted) throw new InputError("放行资格不足：此提交同输入须有复测通过、评审通过，或本人的接受未验证意图");
   return {...b,unverified:!verified};

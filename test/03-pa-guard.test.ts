@@ -4,8 +4,8 @@ import { appendFileSync, existsSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import { fixture, getJson, until, write, writeFixtureScript } from "./helpers.ts";
-import { Ledger, type Task } from "../src/core/store.ts";
+import { fixture, fakeLeadActions, getJson, until, write, writeFixtureScript } from "./helpers.ts";
+import { Ledger, locked, type Task } from "../src/core/store.ts";
 import { state } from "../src/core/state.ts";
 import { jsonLines } from "../src/infra/files.ts";
 
@@ -17,7 +17,7 @@ const binding = (f: Fixture) => ({protocol:"loop-start-guard/1",repo:f.repo,card
   configHash:existsSync(configFile(f)) ? sha256(configFile(f)) : null,maxStep:"测试"});
 const start = (f: Fixture, guard=binding(f), id="01") => ["启动",f.card,"--派单编号",`pa-dispatch-${id}`,"--指令编号",`pa-start-${id}`,"--if-start",JSON.stringify(guard)];
 const query = async (f: Fixture, id: string) => (await f.call(["查询",id,"--brief"])).executions[0];
-const tick = async (f: Fixture, id: string) => assert.deepEqual((await f.call(["tick",id])).errors,[]);
+const tick = (f:Fixture,id:string)=>assert.deepEqual(f.pulse(join(f.root,id)).errors,[]);
 const token = (s: any) => {
   assert.equal(s.loop.control?.protocol,"loop-stop-guard/1");
   assert.equal(typeof s.loop.control.token,"string");
@@ -33,10 +33,10 @@ const submit = (f: Fixture, task: Task, content: string) => {
 const getTask = (dir: string) => new Ledger(dir).task;
 const controls = (dir: string) => new Ledger(dir).rows.filter(r=>["答复","续跑","加轮"].includes(r.type));
 const openRows = (dir: string) => new Ledger(dir).rows.filter(r=>r.type==="开工");
-async function settleWindow(dir: string) {
+async function settleWindow(dir: string,type="settle") {
   const pid=state(new Ledger(dir),false).window?.owner?.pid, event=randomUUID();
   assert(pid);
-  appendFileSync(join(dir,"window-control.jsonl"),JSON.stringify({id:event,pid,type:"settle"})+"\n");
+  appendFileSync(join(dir,"window-control.jsonl"),JSON.stringify({id:event,pid,type})+"\n");
   await until(dir,()=>jsonLines<{id:string}>(join(dir,"window-control-ack.jsonl")),rows=>rows.some(r=>r.id===event));
 }
 async function observe(call: Fixture["call"], args: string[]) {
@@ -139,23 +139,24 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
     assert.equal(accepted.accepted,true);
   });
 
-  test("A2 · 答复只归原疑问；心跳及等本人投影不换条件；同题新问换条件",async t=>{
+  test("A2 · 忙窗答复只归原疑问，闲窗不报等本人，同题新问换条件",async t=>{
     const f=project(t), receipt=await f.call(["启动",f.card]), {executionId:id,taskDir:dir}=receipt;
     await f.call(["准备",id]); await f.call(["开窗口",id]);
     const task=getTask(dir), live=()=>state(new Ledger(dir));
     await until(dir,()=>live().busy,Boolean);
     const question="保留旧入口吗？\n请决定。", first=token((await ask(f,task,question)).status);
     assert.equal(token(await query(f,id)),first);
-    await tick(f,id); const before=getJson(receipt.status);
-    await tick(f,id); const heartbeat=getJson(receipt.status);
+    await f.pump(dir,l=>!!l.last("组长"),{pulse:()=>tick(f,id)});
+    locked(dir,()=>{}); await tick(f,id); const before=getJson(receipt.status);
+    locked(dir,()=>{}); f.pulse(dir,Date.parse(before.updatedAt)+1); const heartbeat=getJson(receipt.status);
     assert.equal(heartbeat.state,"working"); assert(heartbeat.updatedAt>before.updatedAt);
     assert.equal(heartbeat.seq,before.seq); assert.equal(token(heartbeat),first);
 
     await settleWindow(dir); await tick(f,id);
     const asleep=await query(f,id);
-    assert.equal(asleep.state,"input_required"); assert.equal(asleep.ledger.waiting.detail,question);
-    assert.equal(token(asleep),first); assert.equal(token(getJson(receipt.status)),first);
-    assert.equal(new Ledger(dir).last("等本人")?.ref,new Ledger(dir).last("疑问")?.n);
+    assert.equal(asleep.state,"working"); assert.equal(asleep.ledger.waiting,null);
+    assert.equal(asleep.loop.control,undefined);assert.equal(new Ledger(dir).last("等本人"),undefined);
+    await settleWindow(dir,"turn");assert.equal(token(await query(f,id)),first);
     await refused(f,action("续跑",id,first),"action_not_allowed");
     assert.deepEqual(controls(dir),[]);
 
@@ -173,11 +174,11 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
 
     const second=token((await ask(f,task,question)).status);
     assert.notEqual(second,first);
-    await settleWindow(dir); await tick(f,id);
     assert.equal(token(await query(f,id)),second);
     await refused(f,answer,"scene_changed");
     const otherCard=write(join(f.repo,"other.json"),JSON.stringify({...f.raw,name:"other"}));
-    const other=await f.call(["启动",otherCard]); await f.call(["准备",other.executionId]);
+    const other=await f.call(["启动",otherCard]); await f.call(["准备",other.executionId]);await f.call(["开窗口",other.executionId]);
+    await until(other.taskDir,()=>state(new Ledger(other.taskDir),false).busy,Boolean);
     const otherToken=token((await ask(f,getTask(other.taskDir),question)).status);
     assert.notEqual(otherToken,second);
     await refused(f,action("答复",other.executionId,second,"--话",words),"scene_changed");
@@ -191,12 +192,14 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
   });
 
   test("A3/A2 · 复测调用失败缺结论，普通断言失败有结论；旧条件不耗新轮",async t=>{
-    const f=project(t,{config:{retry:{times:0},setup:'if [ -f "$LOOP_TASK_DIR/fail-check" ]; then echo "temporary test setup failure" >&2; exit 1; fi'},
-      card:{limits:{测试:{maxRepairs:1}}}}), task=await f.prepare(), id=task.executionId, fail=join(task.dir,"fail-check");
+    const f=project(t,{config:{setup:'if [ -f "$LOOP_TASK_DIR/fail-check" ]; then echo "temporary test setup failure" >&2; exit 1; fi'},
+      card:{limits:{测试:{maxRepairs:1}}}});
+    fakeLeadActions(f,`if(has('轮数用完')) report('轮数用完'); else if(has('工具失败')) report('环境修不好'); else later();`);
+    const task=await f.prepare(), id=task.executionId, fail=join(task.dir,"fail-check");
     const {commit}=await submit(f,task,"will pass after setup\n");
     write(fail,""); const attempt=await observe(f.call,["复测",id]);
     assert.equal(attempt.error.category,"临时故障");
-    await tick(f,id);
+    await f.pump(task.dir,l=>!!state(l).wait);
     const temporary=await query(f,id), first=token(temporary), unverified=temporary.loop.retest;
     assert.equal(temporary.ledger.waiting.reason,"环境修不好"); assert.equal(temporary.ledger.recovery.pendingDeploy,null);
     assert.equal(unverified.commit,commit); assert.equal(unverified.kind,"重试");
@@ -215,7 +218,7 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
 
     const bad=await submit(f,task,"bad\n");
     assert.equal((await observe(f.call,["复测",id])).code,1);
-    await tick(f,id);
+    await f.pump(task.dir,l=>!!state(l).wait);
     const product=await query(f,id), second=token(product), ordinary=product.loop.retest;
     assert.equal(ordinary.commit,bad.commit); assert.equal(ordinary.kind,"产品"); assert.equal(ordinary.result,"失败");
     assert.equal(ordinary.unit,"失败"); assert.equal(ordinary.ref,new Ledger(task.dir).last("复测")?.ref);
@@ -235,12 +238,14 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
   });
 
   for (const scene of ["轮数用完","已停止"]) test(`A2 返修 · 原子续跑：${scene}带话，在提交帧前后中断`,async t=>{
-    const f=project(t,{card:{limits:{测试:{maxRepairs:1}}}}), task=await f.prepare(), {executionId:id,dir}=task;
-    const round=scene==="轮数用完";
+    const f=project(t,{card:{limits:{测试:{maxRepairs:1}}}}), round=scene==="轮数用完";
+    if (round) fakeLeadActions(f,`if(has('轮数用完')) report('轮数用完'); else later();`);
+    const task=await f.prepare(), {executionId:id,dir}=task;
     if (round) {
       await submit(f,task,"bad\n");
       assert.equal((await observe(f.call,["复测",id])).code,1);
-      await tick(f,id);
+      await f.pump(dir,l=>!!state(l).wait);
+      await until(dir,()=>new Ledger(dir).last("组长"),Boolean); // 在注入续跑撕帧前，组长已完成本次记账。
     } else await f.call(["停止",id]);
     const before=await query(f,id), guard=token(before), words="  保留原话，继续办理。\r\n\t第二行。  \n";
     assert.equal(before.state,round ? "input_required" : "cancelled");
