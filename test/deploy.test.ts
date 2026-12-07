@@ -1,19 +1,36 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
-import { fixture, checkedFixture, fakeLeadActions, write, writeFixtureScript, deliverAndSettle, until, sq } from "./helpers.ts";
-import { Ledger } from "../src/core/store.ts";
+import { isAbsolute, join } from "node:path";
+import { fixture, checkedFixture, fakeLeadActions, write, writeFixtureScript, deliverAndSettle, until, sq, getJson, MUST, ROOT } from "./helpers.ts";
+import { Ledger, locked } from "../src/core/store.ts";
 import { pathToFileURL } from "node:url";
 import { state } from "../src/core/state.ts";
 import { alive, signalProcess, type Identity } from "../src/infra/exec.ts";
 const settings=(flow:string[])=>({card:{flow},config:{snapshot:"snapshot.sh",deploy:{cmd:"deploy.sh",check:"check.sh",rollback:"rollback.sh",env:{APP_DIR:"isolated"}}}});
 const auto=settings(["开发评审","测试","合入","部署"]);
-function project(t:any,check="exit 0",rollback="exit 0",flow=["开发评审","测试"]) {
-  const f=fixture(t,settings(flow));
-  writeFixtureScript(join(f.repo,"deploy.sh"),"sh",'echo "$LOOP_DEPLOY_COMMIT;$APP_DIR" > "$LOOP_EVIDENCE_DIR/observed"\n');
-  writeFixtureScript(join(f.repo,"check.sh"),"sh",check+"\n");
-  writeFixtureScript(join(f.repo,"rollback.sh"),"sh",'echo "$LOOP_DEPLOY_FAILED" >> "$LOOP_EVIDENCE_DIR/rollback-cause"\n'+rollback+"\n");
+const observeProof=(step:string)=>`printf '%s' "\${LOOP_TEST_PROOF-unset}" > "$LOOP_EVIDENCE_DIR/proof-${step}.path"
+if [ "\${LOOP_TEST_PROOF+x}" ]; then cp "$LOOP_TEST_PROOF" "$LOOP_EVIDENCE_DIR/proof-${step}.json" || exit 1; fi
+`;
+const observedProof=(dir:string,step:string)=>readFileSync(join(dir,`proof-${step}.path`),"utf8");
+function assertProof(dir:string,expected:{commit:string;tree:string;result:string;command:string;log:string[]}) {
+  const path=join(dir,"test-proof.json");
+  assert(isAbsolute(path));assert.deepEqual(getJson(path),expected);
+  assert(expected.log.length && expected.log.every(existsSync));
+  for (const step of ["cmd","check"]) {
+    assert.equal(observedProof(dir,step),path);assert.deepEqual(getJson(join(dir,`proof-${step}.json`)),expected);
+  }
+}
+function assertNoProof(dir:string) {
+  for (const step of ["cmd","check"]) assert.equal(observedProof(dir,step),"unset");
+  assert(!existsSync(join(dir,"test-proof.json")));
+}
+function project(t:any,check="exit 0",rollback="exit 0",flow=["开发评审","测试"],options:Parameters<typeof fixture>[1]={}) {
+  const f=fixture(t,{...settings(flow),...options});
+  f.env.LOOP_TEST_PROOF=join(f.base,"stale-proof.json"); // 替身不得继承外部残留值。
+  writeFixtureScript(join(f.repo,"deploy.sh"),"sh",observeProof("cmd")+'echo "$LOOP_DEPLOY_COMMIT;$APP_DIR" > "$LOOP_EVIDENCE_DIR/observed"\n');
+  writeFixtureScript(join(f.repo,"check.sh"),"sh",observeProof("check")+check+"\n");
+  writeFixtureScript(join(f.repo,"rollback.sh"),"sh",observeProof("rollback")+'echo "$LOOP_DEPLOY_FAILED" >> "$LOOP_EVIDENCE_DIR/rollback-cause"\n'+rollback+"\n");
   writeFixtureScript(join(f.repo,"snapshot.sh"),"sh",'echo \'{"good":true}\' > "$LOOP_SNAPSHOT_OUT"\n');
   f.git("add",".");f.git("commit","-m","deployment doubles"); return f;
 }
@@ -28,7 +45,7 @@ const interruptedFixture=deploymentSeed(`echo cmd >> "$LOOP_TASK_DIR/sequence"
 if [ ! -e "$LOOP_TASK_DIR/deploy-started" ]; then
   echo original > "$LOOP_EVIDENCE_DIR/origin"; touch "$LOOP_TASK_DIR/deploy-started"
   while :; do sleep .03; done
-fi`,"exit 0",`grep -qx original "$LOOP_EVIDENCE_DIR/origin" || exit 2
+fi`,"exit 0",`${observeProof("rollback")}grep -qx original "$LOOP_EVIDENCE_DIR/origin" || exit 2
 echo "$LOOP_DEPLOY_FAILED" >> "$LOOP_TASK_DIR/sequence"`,true);
 const pauseRelease=`touch "$LOOP_TASK_DIR/deploy-started"
 while [ ! -e "$LOOP_TASK_DIR/allow-finish" ]; do sleep .03; done`;
@@ -42,17 +59,60 @@ echo "$LOOP_DEPLOY_FAILED" >> "$LOOP_EVIDENCE_DIR/rollback-cause"`);
 // 不与同组另一份真实部署争用；用例内的部署、退出、补偿进程仍独立运行。
 describe("隔离部署与恢复",{concurrency:1},registerCases);
 function registerCases() {
-test("部署 · 绑最后收货 SHA、隔离检出、前后快照、重复不部署、可退回",async t=>{
+test("A1/A3 · 部署 cmd 和 check 收到复测证明，重复不部署，手工退回不传证明",async t=>{
   const f=project(t), x=await f.prepare();write(join(x.worktree,"src/app.txt"),"deployed version\n");const {commit}=await deliverAndSettle(x.dir);
   const r=await f.call(["部署",x.executionId]);assert.equal(r.commit,commit);assert.deepEqual(r.steps.map(x=>x.name),["cmd","check"]);
+  const retest=new Ledger(x.dir).last("复测")!.check!;
+  assertProof(r.evidenceDir,{commit,tree:f.git("rev-parse",commit+"^{tree}"),result:"通过",command:f.raw.tasks[0].test,log:retest.evidence});
   assert.equal(readFileSync(join(r.evidenceDir,"observed"),"utf8").trim(),commit+";isolated");
   assert.equal(readFileSync(join(r.evidenceDir,"snapshot-after.json"),"utf8").trim(),'{"good":true}');assert(!f.git("worktree","list").includes("dev-loop-check-"));
-  assert.deepEqual(await f.call(["部署",x.executionId]),r);assert.equal((await f.call(["退回",x.executionId])).result,"已退回");assert.equal(f.git("rev-parse","dev"),x.baseCommit);
+  assert.deepEqual(await f.call(["部署",x.executionId]),r);assert.equal((await f.call(["退回",x.executionId])).result,"已退回");
+  assert.equal(observedProof(r.evidenceDir,"rollback"),"unset");assert.equal(f.git("rev-parse","dev"),x.baseCommit);
 });
+
+test("A2 · 复测通过但接受未验证合入，部署不传证明",async t=>{
+  const flow=["开发评审","测试"], f=project(t,"exit 0","exit 0",flow,{reviewer:`printf %s ${sq(MUST)}`,card:{flow,limits:{开发评审:{maxRepairs:0}}}}), x=await f.prepare();
+  write(join(x.worktree,"src/app.txt"),"unverified deployment\n");const {commit}=await deliverAndSettle(x.dir);
+  assert.equal(new Ledger(x.dir).last("复测")?.check?.result,"通过");
+  assert.equal((await f.call(["合入",x.executionId,"--接受未验证"])).unverified,true);
+  const r=await f.call(["部署",x.executionId]);assert.equal(r.commit,commit);assert.equal(r.result,"已部署");assertNoProof(r.evidenceDir);
+});
+
+test("A4 · 合入后单独部署沿用原绑定的 E2E 复测命令和证据",async t=>{
+  const f=project(t), card={...f.raw,tasks:[{...f.raw.tasks[0],e2e:[{id:"S1",checks:["复测证据"]}]}]};
+  write(f.card,JSON.stringify(card));write(join(f.repo,"e2e.cjs"),readFileSync(join(ROOT,"test/e2e-fixture.cjs")));
+  f.git("add","card.json","e2e.cjs");f.git("commit","-m","E2E deployment fixture");
+  const x=await f.prepare(), command="  printf '%s\\n' 'E2E start'\nnode e2e.cjs\n";
+  const changeCommand=(test:string)=>write(f.card,JSON.stringify({...card,tasks:[{...card.tasks[0],test}]}));
+  changeCommand(command); // 旧入口可刷新命令，开工快照并非这次实际运行的命令。
+  write(join(x.worktree,"src/app.txt"),"bound deployment\n");const {commit}=await deliverAndSettle(x.dir);
+  await f.call(["合入",x.executionId]);changeCommand("exit 1");
+  const {merge,retest}=locked(x.dir,l=>{
+    const merge=l.last("合入")!, retest=l.last("复测")!, check=retest.check!;
+    const later=write(join(x.dir,"later-test.log"),"later evidence\n");
+    l.add({type:"复测",sha:commit,key:retest.key,result:"通过",check:{...check,detail:check.detail!.replace(command,"exit 0"),evidence:[later]}});
+    return {merge,retest};
+  });
+  assert(retest.check!.attempt);
+  const r=await f.call(["部署",x.executionId]);assert.equal(r.commit,commit);
+  assertProof(r.evidenceDir,{commit,tree:merge.check!.tree,result:"通过",command,log:retest.check!.evidence});
+});
+
+test("部署 · 复测缺少命令原文仍能部署，不传证明",async t=>{
+  const f=project(t), x=await f.prepare();write(join(x.worktree,"src/app.txt"),"legacy proof\n");await deliverAndSettle(x.dir);
+  locked(x.dir,l=>{
+    const {type,sha,key,result,check}=l.last("复测")!;
+    l.add({type,sha,key,result,check:{...check!,detail:undefined}});
+  });
+  const r=await f.call(["部署",x.executionId]);assert.equal(r.result,"已部署");assertNoProof(r.evidenceDir);
+});
+
 for (const good of [true,false]) test(`部署 · 探活失败，${good?"回退成功交组长":"回退也失败直接上报"}，不发回开发`,async t=>{
   const f=project(t,"exit 1",good?"exit 0":"exit 1",["开发评审","测试","合入","部署"]),x=await f.prepare();write(join(x.worktree,"src/app.txt"),"deployed version\n");await deliverAndSettle(x.dir);
   const l=await f.pump(x.dir,l=>good ? l.rows.some(r=>r.event==="工具失败" && r.step==="部署") : !!state(l).wait);
-  assert.equal(l.last("部署")!.check!.result,good?"部署失败，已回退":"部署失败，回退也失败");
+  const deployed=l.last("部署")!;
+  assert.equal(deployed.check!.result,good?"部署失败，已回退":"部署失败，回退也失败");
+  assert.equal(observedProof(deployed.value.evidenceDir,"rollback"),"unset");
   assert.equal(l.last("合入")?.result,"成功");assert.equal(l.last("发回"),undefined);
   assert.equal(state(l).wait?.wait,good ? undefined : "环境修不好");
 });
@@ -66,6 +126,8 @@ for (const stopped of [false,true]) test(`R2-4 · 部分发布后杀 worker${sto
   assert.equal(readFileSync(join(x.dir,"sequence"),"utf8"),stopped ? "cmd\ninterrupted\n" : "cmd\ninterrupted\ncmd\n");
   assert(finished.rows.some(r=>r.type==="部署" && r.kind==="重试" && !r.check));
   assert.equal(finished.rows.filter(r=>r.type==="部署已回退").length,1);
+  const dir=finished.last("部署已回退")!.value.evidenceDir;
+  assert(existsSync(join(dir,"test-proof.json")));assert.equal(observedProof(dir,"rollback"),"unset");
   if (stopped) assert.equal(state(finished).stop?.result,"已停止");
 });
 

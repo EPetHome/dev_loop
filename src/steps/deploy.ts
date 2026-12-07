@@ -1,8 +1,8 @@
 import { mkdirSync, accessSync, constants, lstatSync, realpathSync, appendFileSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { checkout } from "../infra/checkout.ts";
-import { span, readText } from "../infra/files.ts";
-import { allTasks, hasLedger, Ledger, locked, type Entry, type Outcome } from "../core/store.ts";
+import { span, readText, writeJson, maybe } from "../infra/files.ts";
+import { allTasks, hasLedger, Ledger, locked, type Check, type Entry, type Outcome } from "../core/store.ts";
 import { InputError } from "../core/card.ts";
 import { snapshot, staticSnapshot } from "../core/snapshot.ts";
 import { inside } from "../infra/config.ts";
@@ -16,6 +16,17 @@ function executable(cwd:string,path:string) {
   try { if (!lstatSync(file).isFile() || !inside(realpathSync(cwd),realpathSync(file))) throw new Error(); accessSync(file,constants.X_OK); return file; }
   catch {throw new InputError("脚本不存在或不可执行："+path);}
 }
+function writeTestProof(dir:string,test?:Check) {
+  const prefix="命令：", detail=test?.detail;
+  if (!test || typeof detail!=="string" || !detail.startsWith(prefix) || !Array.isArray(test.evidence) || !test.evidence.length) return;
+  // 复测账本的 detail 保留命令原文；E2E 在命令后追加退出码和场景摘要。
+  const ends=test.attempt ? [...detail.matchAll(/\n退出码：0\n(?:本次选中：[^\n]+|本次未选中 E2E 场景)\n普通检查：通过(?=\n|$)/g)] : [];
+  if (test.attempt && ends.length!==1) return;
+  const command=detail.slice(prefix.length,ends[0]?.index);
+  if (!command.trim()) return;
+  const path=resolve(dir,"test-proof.json"), {commit,tree,result,evidence:log}=test;
+  return maybe(()=>{writeJson(path,{commit,tree,result,command,log});return path;});
+}
 const peers=(l:Ledger)=>allTasks(dirname(l.dir)).filter(hasLedger).map(d=>new Ledger(d)).filter(other=>other.task.repo===l.task.repo);
 export async function deploy(l:Ledger,j:Entry):Promise<Outcome> {
   const start=Date.now(), t=l.task, sha=j.sha!, cfg=t.config.deploy;
@@ -26,8 +37,9 @@ export async function deploy(l:Ledger,j:Entry):Promise<Outcome> {
     throw new InputError("线上仍有待确认的部署，必须先回退原尝试");
   const own=join(l.dir,`deploy-${sha.slice(0,7)}-${j.n}`), evidenceDir=interrupted?.value.evidenceDir || own,
     log=own+".log", onDev=isAncestor(t.repo,sha,devRef);
+  let verifiedTest:Check|undefined, testProof:string|undefined;
   if (j.step==="部署" && !interrupted) {
-    requireGate(new Ledger(l.dir),sha);
+    verifiedTest=requireGate(new Ledger(l.dir),sha).verifiedTest;
     if (j.intent && !onDev) throw new InputError("交付提交未在本地 dev 上");
   }
   if (j.step==="退回" && (last?.type!=="部署" || last.value?.executionId!==t.executionId || !cfg.rollback)) throw new InputError("只能退回项目最新一次部署，且须登记 rollback");
@@ -35,7 +47,8 @@ export async function deploy(l:Ledger,j:Entry):Promise<Outcome> {
   const perform=async (cwd:string,name:string,path:string,failed?:string,dir=evidenceDir)=>{
     const time=Date.now(); appendFileSync(log,`$ ${path}\n`);
     const r=await run({...t,worktree:cwd},executable(cwd,path),[],cfg.timeoutMin*60000,undefined,{
-      ...cfg.env,LOOP_DEPLOY_COMMIT:sha,LOOP_REPO:t.repo,LOOP_EVIDENCE_DIR:dir,LOOP_DEPLOY_FAILED:failed
+      ...cfg.env,LOOP_DEPLOY_COMMIT:sha,LOOP_REPO:t.repo,LOOP_EVIDENCE_DIR:dir,LOOP_DEPLOY_FAILED:failed,
+      LOOP_TEST_PROOF:name==="cmd" || name==="check" ? testProof : undefined
     },true);
     steps.push({name,path,code:r.code,seconds:(Date.now()-time)/1000,killed:r.killed});
     appendFileSync(log,`${r.output}\n退出码 ${r.code}\n`);
@@ -57,6 +70,7 @@ export async function deploy(l:Ledger,j:Entry):Promise<Outcome> {
       for (const path of [cfg.cmd,cfg.check,cfg.rollback]) if (path) executable(cwd,path);
       staticSnapshot(t,cwd,sha,join(evidenceDir,"snapshot-static.json"),last?.sha); await snapshot(t,cwd,sha,join(evidenceDir,"snapshot-before.json"),"live");
       locked(l.dir,book=>{if(projectedStop(book))throw new InputError("任务已停止");book.add({type:"部署开始",ref:j.n,sha,value:{evidenceDir}});});
+      testProof=writeTestProof(evidenceDir,verifiedTest);
       const failed=!await perform(cwd,"cmd",cfg.cmd) ? "cmd" : cfg.check && !await perform(cwd,"check",cfg.check) ? "check" : "";
       if (failed) return !cfg.rollback ? "未回退" : await perform(cwd,"rollback",cfg.rollback,failed) ? "已回退" : "回退也失败";
       if (cfg.check) await snapshot(t,cwd,sha,join(evidenceDir,"snapshot-after.json"),"live"); return "";
