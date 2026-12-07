@@ -14,6 +14,7 @@ import { recoverWindowMerge } from "../steps/merge.ts";
 import { blockerOf, exhausted, leadDecision, leadDue, leadWatchdog, recheckReady, recoverLead, stalled, used } from "../core/lead.ts";
 import { cancelCheck } from "../core/run.ts";
 import { rootReview } from "../core/recheck.ts";
+import { returnHintText } from "../core/hints.ts";
 const circle="⓪①②③④⑤⑥⑦⑧";
 type Decision=Omit<Entry,"n"|"at"> & {job?:Partial<Job> & {step:Step}};
 export function decide(l:Ledger,prepared?:CardState) {
@@ -108,7 +109,8 @@ export function decide(l:Ledger,prepared?:CardState) {
   const product=(r:Entry,step:"复测"|"评审")=>{
     if (returnOf(step,r)) return;
     const items=r.value?.items || [], raw=r.text || (items.length ? "评审必修：\n"+items.join("\n") : "按检查原文修复后交付");
-    return say(8,raw,{type:"发回",ref:r.n,step,count:1,value:{items},todo:raw});
+    const reminders=step==="评审" ? returnHintText(rows,r.n) : "", todo=reminders ? raw+"\n\n"+reminders : raw;
+    return say(8,todo,{type:"发回",ref:r.n,step,count:1,value:{items},todo});
   };
   // 同提交检查和它们的结果都在窗口忙与待办拦截之前。
   if (s.b && !accepted) {

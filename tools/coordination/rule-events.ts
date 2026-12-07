@@ -151,7 +151,39 @@ function ineffectiveCount(events: RuleEvent[], books: ReadonlyMap<string,Book>) 
   }
   return matched.size;
 }
+const emptyHintCounts=()=>({hinted:0,adopted:0,skipped:0});
+function countHints(books:Book[]) {
+  type Counts=ReturnType<typeof emptyHintCounts>;
+  const byRule=new Map<string,Map<string,Counts>>();
+  for (const book of books) {
+    // 不按轮次合并：同轮完整重评有自己的提醒，回复只认发回所引用的原评审。
+    const open=new Map<string,{ruleId:string;round:unknown;counts:Counts}>();
+    for (const {value:r} of book.rows) {
+      const v=object(r.value);
+      if (r.type!=="评审" || r.kind || !["通过","必修"].includes(resultOf(r)) || Object.hasOwn(v,"recheck")) continue;
+      for (const raw of array(v.hints)) {
+        const h=object(raw), ruleId=str(h.ruleId), key=`${r.n}:${h.number}`;
+        if (!ruleId || !Number.isSafeInteger(h.number) || open.has(key)) continue;
+        const repos=byRule.get(ruleId) ?? new Map<string,Counts>(), counts=repos.get(book.repo) ?? emptyHintCounts();
+        byRule.set(ruleId,repos);
+        repos.set(book.repo,counts);
+        counts.hinted++;
+        open.set(key,{ruleId,round:h.round,counts});
+      }
+      for (const raw of array(v.hintReplies)) {
+        const h=object(raw), key=`${h.review}:${h.number}`, target=open.get(key);
+        if (!target || h.ruleId!==target.ruleId || h.round!==target.round || h.verified!==true) continue;
+        if (h.action==="采纳") target.counts.adopted++;
+        else if (h.action==="跳过") target.counts.skipped++;
+        else continue;
+        open.delete(key);
+      }
+    }
+  }
+  return byRule;
+}
 export function ruleStats(cards: GateCard[], books: Book[], events: RuleEvent[], cfg: KnowledgeConfig, multiRepo: boolean) {
+  const hints=countHints(books);
   const byExecution = new Map(books.map(book=>[book.id,book])), batchesByRepo = new Map<string|null,Map<string,Book[]>>();
   for (const book of books) for (const repo of [null,book.repo]) {
     const batches = batchesByRepo.get(repo) || new Map<string,Book[]>();
@@ -162,7 +194,12 @@ export function ruleStats(cards: GateCard[], books: Book[], events: RuleEvent[],
   for (const event of events) groups.set(event.ruleId,[...(groups.get(event.ruleId) || []),event]);
   for (const card of cards) rules.set(card.id,[...(rules.get(card.id) || []),card]);
   const stat = (ruleId: string, card: GateCard | undefined, unique: boolean) => {
-    const repo = card?.repo ?? null;
+    const repo = card?.repo ?? null, hintCounts=emptyHintCounts();
+    for (const [from,counts] of hints.get(ruleId) ?? []) if (!repo || repo===from) {
+      hintCounts.hinted+=counts.hinted;
+      hintCounts.adopted+=counts.adopted;
+      hintCounts.skipped+=counts.skipped;
+    }
     // 归属不明的漏网单只有 ID 唯一时才计入项目卡；执行事件绝不跨仓。
     const seen=(groups.get(ruleId) || []).filter(e=>!repo || e.repo===repo || e.repo===null && unique);
     const count=(event:RuleEvent["event"])=>seen.filter(v=>v.event===event).length;
@@ -179,12 +216,12 @@ export function ruleStats(cards: GateCard[], books: Book[], events: RuleEvent[],
     }
     const ineffectiveBatches = card?.status===activeRule ? ineffectiveCount(seen,byExecution) : 0;
     return {ruleId,ruleHash:card?.hash ?? null,source:card ? ref(card.file) : seen[0]?.source,...(multiRepo && {repo}),
-      injected,cited,overturned,penetrated,overturnedRatio,consecutiveZeroHitBatches,ineffectiveBatches,
+      injected,cited,overturned,penetrated,...hintCounts,overturnedRatio,consecutiveZeroHitBatches,ineffectiveBatches,
       suspectedIneffective:ineffectiveBatches>=cfg.overturnedThreshold,
       suspectedFalsePositive:overturned>=cfg.overturnedThreshold || overturnedRatio!==null && overturnedRatio>cfg.overturnedRatio,
       zeroHit:consecutiveZeroHitBatches>=cfg.zombieZeroHitBatches};
   };
-  return [...new Set([...rules.keys(),...groups.keys()])].sort(byId).flatMap(ruleId=>{
+  return [...new Set([...rules.keys(),...groups.keys(),...hints.keys()])].sort(byId).flatMap(ruleId=>{
     const known=rules.get(ruleId);
     return known ? known.map(card=>stat(ruleId,card,known.length===1)) : [stat(ruleId,undefined,false)];
   });

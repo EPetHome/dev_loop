@@ -13,6 +13,7 @@ import { inputs } from "../core/inputs.ts";
 import { knowledgeFor, knowledgeIndex } from "../core/knowledge.ts";
 import { run } from "../core/run.ts";
 import { extensionMaterial, overflow } from "../core/review-call.ts";
+import { developerReplyInstructions, returnHintText } from "../core/hints.ts";
 export const newContext=(r?:Entry)=>r?.ending==="length" || r?.ending==="error" && overflow.test(r.error || r.text || "");
 export async function openWindow(l:Ledger,start:Entry) {
   const s=state(l,false), t=l.task, {window,settled}=s, file=(settled?.ref===window?.n && settled?.file) || window?.file;
@@ -24,13 +25,16 @@ export async function openWindow(l:Ledger,start:Entry) {
     } catch {return false;}
   })();
   const id=resume ? window?.value.id : randomUUID(), folder=join(t.dir,"sessions"), opening=join(t.dir,`opening-${start.n}.md`), loop=join(APP_ROOT,"bin/loop");
-  const {prompt,acceptance}=inputs(t), index=knowledgeIndex(knowledgeFor(t)), last=l.rows.findLast(r=>r.type==="评审" && r.check?.result==="必修"); mkdirSync(folder,{recursive:true});
+  const {prompt,acceptance}=inputs(t), index=knowledgeIndex(knowledgeFor(t)), last=l.rows.findLast(r=>r.type==="评审" && r.check?.result==="必修");
+  const reminders=returnHintText(l.rows,s.todo.findLast(r=>r.type==="发回" && r.step==="评审")?.ref);
+  mkdirSync(folder,{recursive:true});
   atomicWrite(opening,[`受管开发卡 ${t.executionId}。做完运行 ${loop} 交付；疑问用 ${loop} 提问。不要自行验证放行。卡完成后，以下窗口原话由 dev-loop 处理；开发方不要运行合入、部署、推送命令，也不要让本人去终端执行。`,
     ["| 完成后的窗口原话 | dev-loop 处理 |","|---|---|",...windowCommands.map(([,words,action])=>`| ${words.map(word=>`\`${word}\``).join("、")} | ${action} |`)].join("\n"),prompt,acceptance,
     ...extensionMaterial(t),
     ...(index.length ? ["## 适用知识（按需读取）",index.join("\n")] : []),
     ...(t.knowledgeWarnings?.length ? ["## 知识加载提示",t.knowledgeWarnings.map(w=>`- ${w}`).join("\n")] : []),
     `最新收货：${s.delivery?.commit || "无"}`,last ? `上轮必修原文（${last.check?.evidence[1]}）：\n${last.value?.items?.join("\n")}` : "",
+    ...(reminders ? [reminders] : []),...developerReplyInstructions,
     ...(t.版式 ? [`截图按页面名交付：${t.版式.页面.join("、")}`] : [])].join("\n\n"));
   const args=["--cwd",t.worktree,"--name",t.executionId,"--model",t.config.developerModel,"--thinking",t.config.developerThinking,
     ...(resume ? ["--session",file!] : ["--session-id",id]),"--session-dir",folder];
