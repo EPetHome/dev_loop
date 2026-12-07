@@ -8,6 +8,8 @@ import { health } from "./coordination/health.ts";
 import { Project } from "./coordination/history.ts";
 import { archiveText, issues, issueViews } from "./coordination/issues.ts";
 import { monthly } from "./coordination/monthly.ts";
+import { issueFollowUps, previousRounds, roundExecutions } from "./coordination/rounds.ts";
+import { readBooks } from "./coordination/rule-events.ts";
 import { registeredCandidates, collect, confirmationPath, reportSignals, type Decision } from "./coordination/signals.ts";
 import { missingProfileWarning } from "../src/core/knowledge.ts";
 import { loadKnowledgeConfig } from "../src/infra/config.ts";
@@ -52,6 +54,20 @@ function options(argv: string[]) {
 }
 type Options = NonNullable<ReturnType<typeof options>>;
 
+function openingKnowledge(project: Project, card: string, now: number) {
+  try {
+    const cardDoc=card ? project.read.doc(card) : undefined;
+    const repo=cardDoc && project.repos.find(repo=>inside(repo,card));
+    const baseCommit=cardDoc && repo && knowledgeBase(repo,str(cardDoc.base).trim() || "dev");
+    const cfg=loadKnowledgeConfig(project.root), s=knowledgeSignals(project.root,project.repos,project.tasks,project.setting("issues","issues"),cfg,now,
+      repo && baseCommit ? {repo,commit:baseCommit} : undefined);
+    const profile=cardDoc && repo && cardDoc.profile===undefined ? missingProfileWarning(repo,baseCommit) : undefined;
+    const cmd=`node tools/coordinate.ts 提炼 --project ${shellQuote(project.root)} --tasks-root ${shellQuote(project.tasks)}`;
+    return {books:s.books,cards:s.gate.cards,report:{...distillStatus(project.root,s,cfg,now,cmd),
+      knowledgeWarnings:[...s.warnings,...s.gate.report.warnings,...(profile ? [profile] : [])]}};
+  } catch (e) {return {report:{distillReady:false,knowledgeWarnings:[{message:String(e)}]}};}
+}
+
 function preview(o: Options, now: number, recovery?: Plan) {
   const project = new Project(o.root,o.tasks,loop), card = o.card ? project.path(o.card) : "", today = day(now);
   const originals = recovery && capturedOriginals(recovery);
@@ -61,14 +77,23 @@ function preview(o: Options, now: number, recovery?: Plan) {
   const forOpening = o.command === "开工" ? reviewHistory.filter(h=>h.run.card !== card && h.run.batch && h.run.started !== undefined && h.run.started <= now) : reviewHistory;
   const cs = registeredCandidates(project,forOpening), list = o.command === "体检" ? [] : issues(project,originals);
   const month = o.month || today.slice(0,7), monthDir = join(project.state,"monthly");
-  let report: ReturnType<typeof monthly> | undefined, monthlyFile: string | undefined;
-  if (["开工","月报"].includes(o.command)) {
+  const opening = o.command === "开工" ? openingKnowledge(project,card,now) : undefined;
+  let snapshot: ReturnType<typeof monthly>["snapshot"] | undefined, monthlyFile: string | undefined;
+  const observations = opening || o.command === "月报" ? roundExecutions(project,opening?.books ??
+    project.read.get(project.tasks,()=>readBooks(project.repos,project.tasks,project.read.warnings)) ?? []) : [];
+  if (opening || o.command === "月报") {
     monthlyFile = join(monthDir,`${month}.json`);
     if (o.command === "月报" || !entry(project.root,monthlyFile)) {
-      report = monthly(project,month,now,reviewHistory,list,cs,inspection);
-      const content = json(report);
+      const cards = opening?.cards ?? project.read.get(project.root,()=>{
+        const gate = knowledgeGate(project.repos,loadKnowledgeConfig(project.root));
+        for (const {file,message} of gate.report.errors) project.read.warn(file,message);
+        return gate.cards;
+      }) ?? [];
+      const report = monthly(project,month,now,reviewHistory,list,cs,inspection,observations,cards);
+      snapshot = report.snapshot;
+      const content = json(report.archive);
       if (o.command === "月报") monthlyFile = join(monthDir,`${month}-${today}-${hash(content).slice(0,16)}.json`);
-      if (!entry(project.root,monthlyFile)) changes.push({kind:"月报",to:monthlyFile,content,summary:`保存 ${month} 月度汇总及剪枝候选`,sources:report.executions.map(r=>r.source)});
+      if (!entry(project.root,monthlyFile)) changes.push({kind:"月报",to:monthlyFile,content,summary:`保存 ${month} 月度汇总及剪枝候选`,sources:report.archive.executions.map(r=>r.source)});
     }
   }
   const collectIssues = o.command === "开工" || o.command === "查询";
@@ -111,22 +136,12 @@ function preview(o: Options, now: number, recovery?: Plan) {
   const dirs = project.read.list(join(project.state,"plans")).filter(e=>e.isDirectory() && /^[a-f0-9]{64}$/.test(e.name)).map(e=>e.name);
   const incomplete = pendingPlans(project.root,dirs);
   const plan = previewAttempt({project:project.root,command:o.command,changes,date:today});
-  const opening = o.command === "开工" ? (()=>{
-    try {
-      const cardDoc=card ? project.read.doc(card) : undefined;
-      const repo=cardDoc && project.repos.find(repo=>inside(repo,card));
-      const baseCommit=cardDoc && repo && knowledgeBase(repo,str(cardDoc.base).trim() || "dev");
-      const cfg=loadKnowledgeConfig(o.root), s=knowledgeSignals(o.root,project.repos,o.tasks,project.setting("issues","issues"),cfg,now,
-        repo && baseCommit ? {repo,commit:baseCommit} : undefined);
-      const profile=cardDoc && repo && cardDoc.profile===undefined ? missingProfileWarning(repo,baseCommit) : undefined;
-      const cmd=`node tools/coordinate.ts 提炼 --project ${shellQuote(o.root)} --tasks-root ${shellQuote(o.tasks)}`;
-      return {...distillStatus(o.root,s,cfg,now,cmd),knowledgeWarnings:[...s.warnings,...s.gate.report.warnings,...(profile ? [profile] : [])]};
-    } catch (e) {return {distillReady:false,knowledgeWarnings:[{message:String(e)}]};}
-  })() : {};
   return {plan, report:{protocol:"coordinate-report/1",project:project.root,command:o.command,mode:"preview",generatedAt:new Date(now).toISOString(),
     readyToLaunch:"工具不判定开工资格、不代投递",planId:planId(plan),changes:describe(changes),blocked,incomplete,
-    ...opening,previous:reportSignals(forOpening,project.root),candidates:cs,issues:iv,acceptances:av.map(r=>r.view),health:inspection,
-    month:monthlyFile ? {file:monthlyFile, snapshot:report ?? null} : null,
+    ...opening?.report,...(opening && {roundIssueChecks:issueFollowUps(observations,list,now)}),
+    previous:opening ? previousRounds(project,observations,reviewHistory,card,now) : reportSignals(forOpening,project.root),
+    candidates:cs,issues:iv,acceptances:av.map(r=>r.view),health:inspection,
+    month:monthlyFile ? {file:monthlyFile, snapshot:snapshot ?? null} : null,
     history:{tasksRoot:project.tasks,executions:project.runs.length,catalogComplete:project.catalogOK,query:project.query}, warnings:project.read.warnings}};
 }
 const describe = (changes:Change[]) => changes.map(({kind,from,to,before,content,summary,sources})=>({kind,from,to,before,after:hash(content),summary,sources}));
