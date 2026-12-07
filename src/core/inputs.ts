@@ -75,7 +75,7 @@ export function requireGate(l:Ledger,sha:string,claim?:Pick<ReturnType<typeof bi
   // 已合入版本的收尾核对原放行绑定，不再读取当前检查输入。
   // claim 只供同一认领锁内的证据核对；产生线上副作用的工具仍自行读取。
   const merge=mergedOf(l,sha), b=mergedBinding(l,sha,merge) || (claim?.sha===sha ? claim : binding(l,sha));
-  const {verified,accepted}=evidence(merge ? l.rows.slice(0,l.rows.indexOf(merge)) : l.rows,sha,b.key,b.tree);
+  const {test,verified,accepted}=evidence(merge ? l.rows.slice(0,l.rows.indexOf(merge)) : l.rows,sha,b.key,b.tree);
   if (!verified && !accepted) throw new InputError("放行资格不足：此提交同输入须有复测通过、评审通过，或本人的接受未验证意图");
-  return {...b,unverified:!verified};
+  return {...b,unverified:!verified,verifiedTest:verified && merge?.value?.unverified!==true ? test?.check : undefined};
 }

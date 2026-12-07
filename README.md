@@ -125,6 +125,7 @@ bin/loop 续跑 "$executionId" --if-stop "$token" --json
 - `lead` 默认 `gpt-6.2-sol/xhigh`（完整模型名见[默认配置](config/defaults.json)），单次 15 分钟，每卡 30 次 / 累计 120 分钟。`extraRounds` 给复测/评审/部署各 3/4/2 轮，每次只加一轮。`retryDelaysMin` 默认 1、5、15、60 分钟，`giveUpHours` 默认 12 小时，只用于组长调用失败；失败不算叫醒次数，实际运行时间仍计入。`lead.cmd` 留空用只读 Pi；替身为仓库相对可执行文件（参数：现场摘要路径、叫醒行号）。旧项目的 `triageModel`、`triageThinking`、`retry`、`cardRetryBudget` 忽略。
 - `setup` 环境准备命令、`localFiles` 仓库相对路径清单；原样复制不算越界。`reviewerCmd` 为空用新开只读 Pi；覆盖时是仓库相对可执行评审脚本（参数：轮次、输入路径、会话编号）。
 - `snapshot`、`deploy.cmd/check/rollback` 为仓库相对可执行脚本；自动部署须三个均登记。`deploy.env` 为大写环境变量，不用 `LOOP_` 前缀，不写密钥。部署和推送不碰 main、不强推、不 stash/reset 用户改动。
+- 部署脚本环境含 `LOOP_DEPLOY_COMMIT`、`LOOP_REPO`、`LOOP_EVIDENCE_DIR`；回退另有 `LOOP_DEPLOY_FAILED`。按复测与评审均通过放行的普通部署，`cmd` 和 `check` 可通过 `LOOP_TEST_PROOF` 读取[复测证明](docs/参考-运行细节.md#合入推送部署释放)；接受未验证及回退不传。
 - `knowledge` 可逐键覆盖[默认配置](config/defaults.json)；卡固定开工配置，协调工具读取当前项目配置。开发与评审从两层只读快照加载知识；起点有 `docs/knowledge/index.md` 时不再读根 `REVIEW.md`。[项目评审规则](docs/参考-运行细节.md#项目评审规则)。开发窗口可显式加载[项目验证手册](docs/参考-运行细节.md#pi-开发验证手册)，不替代复测。
 
 ## 等本人和证据
