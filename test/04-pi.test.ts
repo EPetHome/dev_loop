@@ -135,6 +135,31 @@ test("N3 · Pi 显示等你、本人中止和正在运行的工具", async t => 
   }
 });
 
+test("T19 A1/A2/A4 · 组长上报期间 Pi 标题随窗口忙闲变化，答复后恢复开发中", async t => {
+  const f = fixture(t), x = await f.prepare(), view = windowView(x);
+  const text = "要定：是否保留旧入口？", detail = " · " + text;
+  const assertWaiting = async (phase: string) => {
+    const pa = (await f.call(["查询", x.executionId])).executions[0];
+    assert.equal(pa.loop.phase, "等你");
+    assert.equal(pa.state, "input_required");
+    assert.ok(pa.message.startsWith("需求疑问：" + text));
+    assertWindow(view, x, phase, detail);
+  };
+
+  view.busy();
+  locked(x.dir, l => l.add({type: "等本人", by: "组长", wait: "需求疑问", text}));
+  await assertWaiting("等你·开发继续中");
+
+  locked(x.dir, l => l.add({type: "窗口", ref: l.last("窗口")!.ref, status: "闲", ending: "stop"}));
+  await assertWaiting("等你");
+
+  view.busy();
+  assertWindow(view, x, "等你·开发继续中", detail);
+  const reply = await f.call(["答复", x.executionId, "--话", "保留旧入口。"]);
+  assert.equal(reply.status.state, "working");
+  assertWindow(view, x, "开发中");
+});
+
 const quoteIntents = (l: Ledger) => l.rows.filter(r => r.type === "合入意图");
 const receipt = async (f: ReturnType<typeof fixture>, persist?: typeof appendFileSync) => {
   const x=await f.prepare(), view=windowView(x,true,persist), {commit}=new Ledger(x.dir).delivery!;
