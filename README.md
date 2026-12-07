@@ -23,6 +23,16 @@ bin/loop 查询 --all --brief --json
 
 工具或 Pi 插件记完事实即叫醒调度；`bin/loop 安装定时` 在当前用户的 LaunchAgents 安装兜底，按仓库 `config/defaults.json` 的 `tickIntervalSec` 执行 `tick --all`。改间隔或迁移安装路径后重新安装；`bin/loop 卸载定时` 停用并删除该项。没有真实安装权限、或不是 macOS 时，可由现有定时任务运行同一个 `bin/loop tick --all`，也可手工单次运行。切换前确认没有还在办的旧执行。按开工时的配置识别：不含 `lead` 的执行只能查询，`tick` 只刷新投影，不派工或回收旧进程。
 
+### 生产和开发分开
+
+生产副本是专门跑卡的独立克隆，`origin` 指向开发仓库，以 detached HEAD 固定版本。在已含升级工具的生产副本中：
+
+- `node tools/promote.ts 检查`：工作区干净、没有活动执行时，沿 `origin/dev` 的第一父链快进。只越过 `reviewed` 合入和仅改 `docs/`、`issues/` 或根目录 `.md` 的普通提交，遇到不合格提交就停在它之前。
+- `node tools/promote.ts 回退`：切回最近一次升级前的提交。不重装刚退掉的版本，有更新的合格版本才继续升级。
+- `node tools/promote.ts 安装定时`：为当前 macOS 用户每 300 秒运行一次检查；`node tools/promote.ts 卸载定时` 可停用。
+
+结果为 JSON；日志 `promote.jsonl` 在任务根上一级目录（默认 `~/.dev-loop/promote.jsonl`）。
+
 ## 命令
 
 | 命令 | 作用 |
