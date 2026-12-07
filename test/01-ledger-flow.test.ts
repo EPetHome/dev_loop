@@ -272,6 +272,7 @@ test("N6 · 开发提问与窗口忙闲投影", async t => {
     assert.equal(projection().loop.wait, null);
     assert.deepEqual(projection().loop.facts.stops, []);
     const query = await status(f, x);
+    assert.equal(query.loop.phase, "开发中");
     assert.equal(query.message, "开发中·有疑问：" + question + "；组长处理：开发提问");
     assert.equal(query.ledger.waiting, null);
     await until(x.dir, () => titleOf(x, owner.pid), title => title.startsWith("【开发中·有疑问】"));

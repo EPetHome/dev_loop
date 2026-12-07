@@ -24,11 +24,12 @@ export function phaseView(l:Ledger,s:CardState) {
   const released=s.side("释放")?.value?.released===true;
   const lastResult=s.results.at(-1), activeLead=s.leadRunning;
   const workingDetail=working?.step==="复测" || working?.step==="评审" ? `${working.step}中 ${working.sha?.slice(0,7) || ""}`.trim() : working && `正在${working.step}`;
-  let phase:Phase | "本人中止" | "开发中·有疑问", detail:string | undefined;
+  let phase:Phase | "本人中止" | "开发中·有疑问" | "等你·开发继续中", detail:string | undefined;
   if (stop) phase=stop.result==="已放弃" && stop===l.last("停") ? "已放弃" : "已停止";
   else if (wait) {
-    phase="等你";
-    const brief=wait.by==="组长" ? wait.text?.split("\n").filter(line=>/^(要定|推荐|依据)：/.test(line)).join("；") : wait.text?.split("\n")[0];
+    const leadReport=wait.by==="组长";
+    phase=leadReport && s.busy ? "等你·开发继续中" : "等你";
+    const brief=leadReport ? wait.text?.split("\n").filter(line=>/^(要定|推荐|依据)：/.test(line)).join("；") : wait.text?.split("\n")[0];
     detail=[brief,workingDetail].filter(Boolean).join("；");
   } else if (suspended) phase="本人中止";
   else if (s.question && (s.t.config.lead || s.busy)) {
@@ -65,7 +66,9 @@ export function phaseView(l:Ledger,s:CardState) {
 export function report(l:Ledger,verbose=false,s=state(l)) {
   const {t,rows,wait,stop,delivery}=s;
   const {phase:displayPhase,working,released,detail,workingDetail}=phaseView(l,s);
-  const phase=displayPhase==="本人中止" || displayPhase==="开发中·有疑问" ? "开发中" : displayPhase; // 保持 PA 的 loop.phase 取值。
+  // 保持 PA 的 loop.phase 取值。
+  const phase=displayPhase==="等你·开发继续中" ? "等你"
+    : displayPhase==="本人中止" || displayPhase==="开发中·有疑问" ? "开发中" : displayPhase;
   const options=wait?.wait ? choices[wait.wait] : [],
     message=stop ? "任务已停止；保留分支和证据"
       : wait ? `${wait.wait}：${wait.text}${workingDetail ? "\n"+workingDetail : ""}\n不回就保留现场。\n${options.join(" / ")}`
