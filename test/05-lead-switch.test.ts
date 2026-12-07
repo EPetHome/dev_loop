@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { tick } from "../src/cli/tick.ts";
+import { decide, tick } from "../src/cli/tick.ts";
 import { Ledger, locked, ledgerFile, PHASES, type Entry, type Task } from "../src/core/store.ts";
 import { requireGate } from "../src/core/inputs.ts";
+import { leadAction, leadDue, startLead, wakeSummary } from "../src/core/lead.ts";
 import { state } from "../src/core/state.ts";
 import { digest, jsonLines } from "../src/infra/files.ts";
-import { fixture as makeFixture, fakeLeadActions, getJson, MUST, PASS, sq, until, write, writeFixtureScript } from "./helpers.ts";
+import { fixture as makeFixture, checkedFixture, fixtureWindow, fixtureChecks, fakeLeadActions, getJson, MUST, PASS, sq, until, write, writeFixtureScript } from "./helpers.ts";
+import { inbox, receiptWindow } from "./window-fixture.ts";
 
 const fixture=(t:Parameters<typeof makeFixture>[0],options:Parameters<typeof makeFixture>[1]={})=>makeFixture(t,{...options,reuseCli:true});
 type Fixture=ReturnType<typeof fixture>;
@@ -33,15 +35,63 @@ async function turn(t:Task,type="settle",text?:string) {
   assert(pid);appendFileSync(join(t.dir,"window-control.jsonl"),JSON.stringify({id,pid,type,text})+"\n");
   await until(t.dir,()=>jsonLines<{id:string}>(join(t.dir,"window-control-ack.jsonl")),r=>r.some(e=>e.id===id));
 }
-async function open(f:Fixture,args=["启动",f.card]) {
+async function open(f:Fixture,args?:string[]) {
+  if (!args) return fixtureWindow(f);
   const {taskDir:dir}=await f.call(args);
   return (await f.pump(dir,l=>{const s=state(l,false);return s.busy && !s.running && !s.queued;})).task;
 }
 const onStop=`if(has('开发提问')) act('重跑',{step:'复测',sha:wake.sha}); else later();`;
 const obsolete=(r?:Entry)=>r?.result==="作废";
+const pushFixture=(released:boolean)=>checkedFixture({card:{flow:["开发评审","测试",...(released ? ["合入"] : [])]}},f=>
+  fakeLeadActions(f,`if(has('工具失败')) report('环境修不好','是否恢复这次推送？');
+    else if(has('答复')) {
+      act('收尾',{sha:'0'.repeat(40),step:'推送'});
+      act('收尾',{sha:wake.sha,step:'部署'});
+      act('收尾',{sha:wake.sha,step:'推送'});
+    } else later();`));
+const pushed=new Map([false,true].map(released=>[released,pushFixture(released)]));
+const guardFixture=checkedFixture();
+function priorPushFailure(dir:string,wait:"环境修不好"|"需求疑问") {
+  // 两条端到端进程场景真实触发缺 origin；这里从失败现场核对答复/续跑、再次认领和实际重试。
+  const {wake,cause}=locked(dir,l=>{
+    const {job:_initial,...intent}=decide(l)!;assert.equal(intent.type,"推送意图");
+    const original=l.add(intent), start=l.add({type:"开始",step:"推送",sha:original.sha,key:original.key,intent:original.n});
+    l.add({type:"推送",step:"推送",sha:start.sha,key:start.key,intent:original.n,ref:start.n,result:"失败",kind:"未知",text:"没有 origin"});
+    const {job:_retry,...trigger}=decide(l)!;assert.equal(trigger.event,"工具失败");
+    const cause=l.add(trigger), schedule=l.add({type:"调度",step:"组长",events:[cause.n]});
+    return {wake:startLead(l,schedule),cause};
+  });
+  assert.equal(leadAction(dir,wake.n,"上报",{wait,question:"是否恢复这次推送？",options:["恢复","保留现场"],
+    recommend:"恢复",impact:"原单",rows:[cause.n],reason:"原推送没有 origin",for:[cause.n]}).accepted,true);
+  locked(dir,l=>l.add({type:"组长",step:"组长",ref:wake.n,result:"完成"}));
+}
+function approveResumedPush(dir:string) {
+  const {wake,trigger,brief}=locked(dir,l=>{
+    const {job,...next}=decide(l)!;assert.equal(next.event,"答复");assert.equal(job,undefined);
+    const trigger=l.add(next), s=state(l);
+    assert.deepEqual(leadDue(l,Date.now(),s),[trigger.n]);
+    const wake=startLead(l,l.add({type:"调度",step:"组长",events:[trigger.n]}));
+    return {wake,trigger,brief:wakeSummary(l,wake,s)};
+  });
+  const apply=(step:"推送"|"部署",sha=wake.sha)=>leadAction(dir,wake.n,"收尾",{step,sha,reason:"原环境已恢复",for:[trigger.n]});
+  assert.equal(apply("推送","0".repeat(40)).accepted,false);
+  assert.equal(apply("部署").accepted,false);
+  assert.equal(apply("推送").accepted,true);
+  locked(dir,l=>l.add({type:"组长",step:"组长",ref:wake.n,result:"完成"}));
+  return brief;
+}
+function deniedAtWake(dir:string,action:"重跑"|"收尾",step:"评审"|"合入") {
+  // 只核对动作入口：前置结论来自真实检查；叫醒/子进程退出在独立的执行用例覆盖。
+  const {wake,trigger}=locked(dir,l=>{
+    const trigger=l.add({type:"事件",event:"开发提问",sha:l.delivery!.commit});
+    const schedule=l.add({type:"调度",step:"组长",events:[trigger.n]});
+    return {wake:startLead(l,schedule),trigger};
+  });
+  return leadAction(dir,wake.n,action,{step,sha:wake.sha,reason:"核对当前提交和授权",for:[trigger.n]});
+}
 
 // 独立的替身进程驱动真实 CLI、窗口扩展和锁内 worker；不调用模型。
-describe("执行团队切换",{concurrency:3},cases);
+describe("执行团队切换",{concurrency:2},cases);
 function cases() {
   test("A2 · 复测超时由组长重跑最新交付，不等本人",async t=>{
     const f=fixture(t,{test:'if [ ! -e "$LOOP_TASK_DIR/ran" ]; then touch "$LOOP_TASK_DIR/ran"; exec sleep 300; fi'});
@@ -76,7 +126,8 @@ function cases() {
     assert.equal(l.last("组长发话")?.closes,l.last("疑问")?.n);assert.equal(state(l).question,undefined);noReport(x);
     const lead=(await query(f,x)).ledger.lead;
     assert.deepEqual(lead.decisions.map((r:any)=>r.accepted),[false,false,true]);assert.equal(lead.decisions[2].quotes[0].text,quotation);
-    assert(readFileSync(join(x.dir,"summary.md"),"utf8").includes(quotation));
+    // 窗口已送达和组长 worker 发布总结是两条独立的路径。
+    await until(x.dir,()=>readFileSync(join(x.dir,"summary.md"),"utf8"),raw=>raw.includes(quotation));
     assert.match((await f.call(["查询","--all","--brief"])).executions[0].message,/组长 叫醒 \d+ 次 \/ 调用失败 0 次 \/ .* 分钟/);
     assert.equal(status(x.dir).ledger,undefined);
   });
@@ -115,7 +166,7 @@ function cases() {
       act('复核',{...p,comment:${JSON.stringify(comment)}});act('复核',{...p,reason:${JSON.stringify(comment)}});
     } else later();`);
     const x=await open(f);locked(x.dir,l=>l.add({type:"答复",text:words}));
-    change(x,"recheck original");await delivery(f,x);await turn(x);
+    change(x,"recheck original");await delivery(f,x);await turn(x);await f.call(["复测",x.executionId]);
     const returned=(await f.pump(x.dir,l=>!!l.last("发回") && state(l,false).busy)).last("发回")!;
     await ask(f,x,"这条必修在验收中吗？");
     const l=await f.pump(x.dir,l=>l.last("发回作废")?.ref===returned.n);
@@ -133,6 +184,7 @@ function cases() {
     for (let i=1;i<=3;i++) {
       if (i>1) await until(x.dir,()=>state(book(x.dir),false).busy,Boolean);
       change(x,`第 ${i} 轮交付`);await delivery(f,x);await turn(x);
+      if (i===1) await fixtureChecks(f,x); // 首轮只建立前置；两次加轮后的新检查由 tick 实际启动。
       await f.pump(x.dir,l=>i===3 ? !!l.last("组长拒绝") : l.rows.filter(r=>r.type==="加轮").length===i);
     }
     const l=book(x.dir), summary=readFileSync(join(x.dir,"lead",`wake-${began(l,"组长")[0].n}.md`),"utf8");
@@ -159,11 +211,107 @@ function cases() {
     const l=await f.pump(x.dir,l=>transcript(x).some(r=>r.content.includes(words)) && began(l,"组长").some(r=>r.events?.includes(event(l,"答复")?.n || -1)));
     assert.equal(l.last("答复")?.text,words);assert.equal(state(l).wait,undefined);
     const summary=readFileSync(join(x.dir,"summary.md"),"utf8");assert.match(summary,/## 组长替你定了什么/);assert(summary.includes(words));
+    await until(x.dir,()=>state(book(x.dir),false).busy,Boolean);
+    assert.equal(f.git("rev-parse","dev"),dev,"答复轮还没停下，不能收尾");
+    await turn(x);
+    const finished=await f.pump(x.dir,l=>l.last("释放")?.value?.released===true);
+    assert.equal(finished.last("合入")?.sha,finished.delivery?.commit);
+    assert.equal(finished.rows.filter(r=>r.type==="提交").length,1,"已送达并处理的收尾答复不需要再交付");
+    assert.deepEqual(state(finished).todo,[]);
+  });
+
+  for (const mode of ["无话续跑","带话续跑","释放后带话续跑","释放关窗后答复"]) test(`R1 收尾续办 · ${mode}，只接办原推送`,async t=>{
+    const released=mode.startsWith("释放"), closed=mode.includes("关窗"), words=mode==="无话续跑" ? undefined : "  本人确认凭证已修复。\n\t按原授权继续。  \n";
+    const command=closed ? "答复" : "续跑", reason=closed ? "需求疑问" : "环境修不好";
+    // 关窗答复走真实 bin 回执；其余用同一真实 CLI 宿主，窗口、重试进程及 Git 副作用不复用。
+    const f=await pushed.get(released)!(t,{publicBin:closed}), inline=closed || mode==="带话续跑";
+    const x=inline ? await f.prepare() : await open(f), {executionId:id,dir}=x, view=inline && !closed ? receiptWindow(x) : undefined;
+    const {commit}=book(dir).delivery!, owner=state(book(dir),false).window?.owner;
+    if (closed) locked(dir,l=>{
+      const opened=l.add({type:"开始",step:"开窗口"});
+      l.add({type:"窗口",status:"开",ref:opened.n}); // 历史窗口没有活动进程，不能拿测试宿主的 PID 当归属。
+      l.add({type:"开窗口",ref:opened.n,result:"成功"});
+    });
+    if (inline) {
+      await f.call(["合入",id]);
+      if (released) assert((await f.call(["释放",id])).released);
+    } else {
+      await turn(x);await f.pump(dir,l=>released ? l.last("释放")?.value?.released===true : !!l.last("完成"));
+    }
+    if (released) {
+      assert(!existsSync(x.worktree));assert.equal((await query(f,x)).loop.control,undefined);
+      await assert.rejects(f.call(["续跑",id]),/工作区已释放或放弃/);
+    }
+    if (inline) {
+      if (view) view.input("合入并推送");
+      else locked(dir,l=>{
+        l.add({type:"窗口原话",text:"合入并推送"});
+        l.add({type:"窗口",status:"断"});
+      });
+      priorPushFailure(dir,reason);
+    } else await turn(x,"input","合入并推送");
+    const paused=await f.pump(dir,l=>state(l,false).wait?.wait===reason && !!l.last("组长"));
+    const first=paused.last("推送")!, intent=paused.last("推送意图")!;
+    assert.match(first.text!,/没有 origin/);assert.equal(first.intent,intent.n);assert.equal(first.sha,commit);
+    assert.equal(paused.last("合入")?.result,"成功");
+    assert.equal(state(paused,false).windowLive,!closed);
+    const waiting=await query(f,x), guard=waiting.loop.control?.token;
+    const rejects=(want:string)=>(e:any)=>JSON.parse(e.stderr).error.result?.refused===want;
+    assert.equal(waiting.loop.phase,"等你");assert.equal(waiting.loop.control?.protocol,"loop-stop-guard/1");assert(guard);
+    await assert.rejects(f.call([closed ? "续跑" : "答复",id,"--if-stop",guard,...(!closed ? ["--话","错入口"] : [])]),rejects("action_not_allowed"));
+    if (released) await assert.rejects(f.call([command,id,...(words ? ["--话",words] : [])]),/工作区已释放或放弃/);
+    const origin=join(f.base,"origin.git");f.git("init","--bare","--template=",origin);f.git("remote","add","origin",origin);
+    const args=[command,id,"--if-stop",guard,...(words ? ["--话",words] : [])];
+    const ack=await f.call(args);assert.equal(ack.accepted,true);assert.equal(ack.guard,guard);assert.equal(ack.status.loop.control,undefined);
+    await assert.rejects(f.call(args),rejects("scene_changed"));if (!closed) view?.flush();
+    const messages=()=>inbox(x).filter(r=>r.content==="本人答复："+words);
+    const inlineBrief=inline ? approveResumedPush(dir) : undefined;
+    const sent=(l:Ledger,n:number)=>l.rows.filter(r=>r.type==="送达" && r.sent?.includes(n));
+    const done=await f.pump(dir,l=>l.last("推送")?.result==="成功" && (!words || closed || sent(l,l.last("答复")!.n).length>0));
+    const response=done.last(words ? "答复" : "续跑")!, trigger=event(done,"答复")!, retried=began(done,"推送").at(-1)!;
+    const wake=began(done,"组长").find(r=>r.events?.includes(trigger.n))!;
+    assert.equal(response.text,words || "续跑");assert.equal(trigger.ref,response.n);assert(wake.n<retried.n);
+    assert.equal(response.resumeWait,paused.last("等本人")?.n);assert.equal(trigger.retryOf,first.n);
+    const brief=inlineBrief ?? readFileSync(join(dir,"lead",`wake-${wake.n}.md`),"utf8");
+    assert(brief.includes(`原收尾：推送 #${first.n} ${commit}（窗口意图 #${intent.n}）`));
+    assert.deepEqual(began(done,"推送").map(r=>[r.sha,r.intent,!!r.retry]),[[commit,intent.n,false],[commit,intent.n,true]]);
+    assert.deepEqual(done.rows.filter(r=>r.type==="组长拒绝").map(r=>r.error),["现场已变化","卡上没有授权：部署"]);
+    assert.equal(f.git("--git-dir="+origin,"rev-parse","refs/heads/dev"),paused.last("合入")?.value?.devAfter);
+    assert.deepEqual(began(done,"部署"),[]);assert.equal(done.rows.filter(r=>r.type==="推送意图").length,1);
+    assert.equal(began(done,"开窗口").length,1);assert.equal(began(done,"复测").length,1);assert.equal(began(done,"评审").length,1);
+    if (released) assert(!existsSync(x.worktree));
+    if (words) {
+      assert.deepEqual(messages().map(r=>[r.pid,r.triggerTurn]),closed ? [] : [[owner?.pid,false]]);
+      assert.equal(sent(done,response.n).length,closed ? 0 : 1);
+      assert(brief.includes(words));
+    }
+    assert.deepEqual(state(done).todo,[]);assert.equal((await query(f,x)).loop.control,undefined);
+  });
+
+  test("R1 收尾续办 · 合入失败后带话，原窗处理完续办同一提交",async t=>{
+    const f=fixture(t), path=join(f.repo,"src/app.txt"), original=readFileSync(path,"utf8");
+    fakeLeadActions(f,`if(has('工具失败')) report('环境修不好');
+      else if(has('答复')) act('收尾',{sha:wake.sha,step:'合入'}); else later();`);
+    const x=await open(f);change(x,"approved original");const {commit}=await delivery(f,x);await turn(x);await fixtureChecks(f,x);
+    await f.pump(x.dir,l=>!!l.last("完成"));
+    write(path,"local changes stop fast-forward\n");await turn(x,"input","合入");
+    const failed=await f.pump(x.dir,l=>state(l,false).wait?.wait==="环境修不好");
+    assert.match(failed.last("合入")!.text!,/local changes/);
+    assert.equal(failed.last("合入")?.sha,commit);assert.equal(f.git("rev-parse","dev"),x.baseCommit);
+    write(path,original);
+    const words="阻碍合入的现场已恢复；继续原意图。", token=(await query(f,x)).loop.control.token;
+    await f.call(["续跑",x.executionId,"--if-stop",token,"--话",words]);
+    const sent=await f.pump(x.dir,l=>state(l,false).busy && inbox(x).some(r=>r.content==="本人答复："+words && r.triggerTurn));
+    assert.equal(began(sent,"合入").length,1);assert.equal(f.git("rev-parse","dev"),x.baseCommit);
+    await turn(x);
+    const done=await f.pump(x.dir,l=>l.last("合入")?.result==="成功");
+    assert.deepEqual(began(done,"合入").map(r=>[r.sha,r.intent,!!r.retry]),[[commit,failed.last("合入意图")!.n,false],[commit,failed.last("合入意图")!.n,true]]);
+    assert.equal(done.rows.filter(r=>r.type==="提交").length,1);assert.deepEqual(state(done).todo,[]);
   });
 
   test("G2 · 评审调用失败只叫醒组长，不自动退避重试",async t=>{
     const f=fixture(t,{reviewer:"echo 'fetch failed' >&2; exit 1"});fakeLeadActions(f,"later();");
-    const x=await f.prepare();change(x,"review failure");await delivery(f,x);
+    const x=await f.prepare();change(x,"review failure");await delivery(f,x);await f.call(["复测",x.executionId]);
     const l=await f.pump(x.dir,l=>!!l.last("组长")), review=l.last("评审")!, trigger=event(l,"工具失败")!;
     for (let i=0;i<3;i++) pulse(f,x.dir);
     assert.equal(trigger.ref,review.n);assert(began(l,"组长")[0].events?.includes(trigger.n));
@@ -171,16 +319,16 @@ function cases() {
   });
 
   test("G3 · 评审已有结论，组长重跑被拒",async t=>{
-    const f=fixture(t);fakeLeadActions(f,`if(has('开发提问')) {act('重跑',{step:'评审',sha:wake.sha});later();} else later();`);
-    const x=await f.prepare();change(x,"review passed");await delivery(f,x);await f.pump(x.dir,l=>!!l.last("完成"));
-    await ask(f,x,"能重跑评审吗？");const l=await f.pump(x.dir,l=>!!l.last("组长拒绝"));
+    const f=await guardFixture(t), x=await f.prepare();await f.pump(x.dir,l=>!!l.last("完成"));
+    assert.equal(deniedAtWake(x.dir,"重跑","评审").accepted,false);
+    const l=book(x.dir);
     assert.equal(l.last("组长拒绝")?.error,"评审已有结论");assert.equal(began(l,"评审").length,1);
   });
 
   test("G4 · 无合入授权，组长收尾被拒且 dev 不动",async t=>{
-    const f=fixture(t);fakeLeadActions(f,`act('收尾',{step:'合入',sha:wake.sha});later();`);
-    const x=await f.prepare(), dev=f.git("rev-parse","dev");change(x,"not authorized");await delivery(f,x);await f.pump(x.dir,l=>!!l.last("完成"));
-    await ask(f,x,"是否另有合入授权？");const l=await f.pump(x.dir,l=>!!l.last("组长拒绝"));
+    const f=await guardFixture(t), x=await f.prepare(), dev=f.git("rev-parse","dev");await f.pump(x.dir,l=>!!l.last("完成"));
+    assert.equal(deniedAtWake(x.dir,"收尾","合入").accepted,false);
+    const l=book(x.dir);
     assert.match(l.last("组长拒绝")!.error!,/卡上没有授权/);assert(!l.last("合入"));assert.equal(f.git("rev-parse","dev"),dev);
   });
 
@@ -202,7 +350,7 @@ function cases() {
       while(!fs.existsSync(dir+'/recheck-go')) await new Promise(ok=>setTimeout(ok,20));
       act('复核',{sha:wake.sha,review:latest('评审').n,items:[0],acceptance:[],answers:[],objection:false,ranges:[{file:'任务单',from:1,to:1}]});
     } else later();`);
-    const x=await open(f);change(x,"blocked review");const {commit}=await delivery(f,x);await turn(x);
+    const x=await open(f);change(x,"blocked review");const {commit}=await delivery(f,x);await turn(x);await f.call(["复测",x.executionId]);
     const said=await f.pump(x.dir,l=>transcript(x).some(r=>r.content==="按任务单先办"));
     assert(said.last("评审")?.blocker);assert.equal(said.last("组长发话")?.closes,undefined);assert.throws(()=>requireGate(said,commit),/放行资格不足/);
     write(join(x.dir,"recheck-go"),"");
@@ -214,10 +362,29 @@ function cases() {
   });
 
   test("G8 · 部署回退失败直接上报环境修不好，不叫醒组长",async t=>{
-    const f=deployment(t,true,true), x=await f.prepare();change(x,"rollback fails");await delivery(f,x);
+    const f=await deployed.get(true)!(t), x=await f.prepare();write(join(x.dir,"rollback-fails"),"");
     const l=await f.pump(x.dir,l=>!!state(l).wait);pulse(f,x.dir);
     assert.deepEqual([l.last("等本人")?.by,state(l).wait?.wait],[undefined,"环境修不好"]);
     assert.equal(began(l,"组长").length,0);assert.equal(status(x.dir).state,"input_required");assert((await query(f,x)).ledger.recovery.pendingDeploy);
+  });
+
+  test("R1 收尾续办 · 释放后回退失败仍走原部署补偿，不发条件",async t=>{
+    const f=await deployed.get(false)!(t), x=await open(f), log=join(x.dir,"rollback-calls");
+    const {commit}=book(x.dir).delivery!;write(join(x.dir,"rollback-fails"),"");await turn(x);
+    await f.pump(x.dir,l=>l.last("释放")?.value?.released===true);assert(!existsSync(x.worktree));
+    await turn(x,"input","合入、部署");
+    const failed=await f.pump(x.dir,l=>state(l,false).wait?.wait==="环境修不好");
+    const effect=failed.last("部署开始")!, waiting=await query(f,x);
+    assert.equal(failed.last("等本人")?.by,undefined);assert.deepEqual(began(failed,"组长"),[]);
+    assert.equal(waiting.loop.control,undefined);
+    assert.deepEqual(waiting.ledger.recovery.pendingDeploy,{commit,ref:effect.ref,evidenceDir:effect.value.evidenceDir});
+    write(join(x.dir,"fixed-rollback"),"");
+    const ack=await f.call(["续跑",x.executionId]);assert.equal(ack.status.loop.wait,null);
+    const repaired=await f.pump(x.dir,l=>!!l.last("部署已回退"));
+    assert.equal(repaired.last("部署已回退")?.value?.evidenceDir,effect.value.evidenceDir);
+    assert.deepEqual(began(repaired,"部署").map(r=>[r.sha,r.repair]),[[commit,undefined],[commit,effect.ref]]);
+    assert.equal(readFileSync(log,"utf8"),"cmd\ninterrupted\n");
+    assert.equal((await query(f,x)).ledger.recovery.pendingDeploy,null);assert(!existsSync(x.worktree));
   });
 
   test("G9 · 未验证有收尾授权时叫醒组长，无权接受或收尾",async t=>{
@@ -253,7 +420,7 @@ function cases() {
     const f=fixture(t,{reviewer:`case "$2" in *review-recheck*) printf '第 4 条：不成立 —— 超出任务单\n';; *) printf %s ${sq(MUST.replace("## 小问题",other+last+"## 小问题"))};; esac`,card:{limits:{开发评审:{maxRepairs:1}}}});
     fakeLeadActions(f,`if(has('轮数用完') && !latest('评审').value.recheck)
       act('复核',{sha:wake.sha,review:latest('评审').n,items:[4],acceptance:[],answers:[],ranges:[],objection:false}); else later();`);
-    const x=await open(f);change(x,"three mandatory items");await delivery(f,x);await turn(x);
+    const x=await open(f);change(x,"three mandatory items");await delivery(f,x);await turn(x);await f.call(["复测",x.executionId]);
     const partial=await f.pump(x.dir,l=>!!l.last("复核通知"));
     await until(x.dir,()=>state(book(x.dir),false).busy,Boolean);await turn(x);
     const l=await f.pump(x.dir,()=>transcript(x).some(r=>r.content.includes("第 4 条经复核撤掉")));
@@ -264,21 +431,50 @@ function cases() {
     assert(!state(l).todo.some(r=>r.type==="复核通知"));
   });
 
-function deployment(t:Parameters<typeof fixture>[0],automatic:boolean,rollbackFails=false) {
-  const f=fixture(t,{card:{flow:["开发评审","测试","合入",...(automatic ? ["部署"] : [])],limits:{部署:{maxRepairs:1}}},
-    config:{deploy:{cmd:"deploy.sh",check:"check.sh",rollback:"rollback.sh"}}});
-  for (const [script,body] of [["deploy",'echo "deploy"; exit 1'],["check","exit 0"],["rollback",rollbackFails ? "exit 1" : "exit 0"]])
-    writeFixtureScript(join(f.repo,script+".sh"),"sh",body+"\n");
-  f.git("add",".");f.git("commit","-m","deployment fixture");return f;
+const deploymentFixture=(automatic:boolean)=>checkedFixture({
+  card:{flow:["开发评审","测试","合入",...(automatic ? ["部署"] : [])],limits:{部署:{maxRepairs:1}}},
+  config:{deploy:{cmd:"deploy.sh",check:"check.sh",rollback:"rollback.sh"}}
+},f=>{
+  writeFixtureScript(join(f.repo,"deploy.sh"),"sh",'echo "deploy"; exit 1\n');
+  writeFixtureScript(join(f.repo,"check.sh"),"sh","exit 0\n");
+  writeFixtureScript(join(f.repo,"rollback.sh"),"sh",`[ -f "$LOOP_TASK_DIR/rollback-fails" ] || exit 0
+printf '%s\\n' "$LOOP_DEPLOY_FAILED" >> "$LOOP_TASK_DIR/rollback-calls"
+[ -f "$LOOP_TASK_DIR/fixed-rollback" ]
+`);
+  fakeLeadActions(f,`if(has('工具失败')) act('收尾',{sha:wake.sha,step:'部署'});
+    else if(has('轮数用完')) report('轮数用完'); else later();`);
+  f.git("add","deploy.sh","check.sh","rollback.sh");f.git("commit","-m","deployment fixture");
+});
+const deployed=new Map([true,false].map(auto=>[auto,deploymentFixture(auto)]));
+async function windowDeployRounds(f:Fixture,x:Task) {
+  // 实际最后一轮执行、失败和回退由卡上授权例及 G8/R1 覆盖；这里核对窗口来源的重试和轮数状态组合。
+  await f.call(["合入",x.executionId]);
+  locked(x.dir,l=>{
+    l.add({type:"窗口原话",text:"部署"});
+    const {job,...intent}=decide(l)!;assert.equal(intent.type,"部署意图");assert.equal(job,undefined);l.add(intent);
+  });
+  for (const retry of [false,true]) {
+    const {wake,trigger}=locked(x.dir,l=>{
+      const job=decide(l)?.job;assert.equal(job?.step,"部署");assert.equal(!!job.retry,retry);assert.equal(job.intent,l.last("部署意图")!.n);
+      const start=l.add({type:"开始",...job});
+      l.add({type:"部署",...job,ref:start.n,result:"失败",kind:"产品"});
+      const {job:block,...next}=decide(l)!;assert.equal(block,undefined);assert.equal(next.event,retry ? "轮数用完" : "工具失败");
+      const trigger=l.add(next);return {trigger,wake:startLead(l,l.add({type:"调度",step:"组长",events:[trigger.n]}))};
+    });
+    const context={for:[trigger.n],reason:"核对这次部署的原始额度"};
+    const result=retry ? leadAction(x.dir,wake.n,"上报",{...context,wait:"轮数用完",question:"是否加轮？",options:["加轮","保留现场"],recommend:"加轮",impact:"部署",rows:[trigger.n]})
+      : leadAction(x.dir,wake.n,"收尾",{...context,step:"部署",sha:wake.sha});
+    assert(result.accepted,result.message);
+    locked(x.dir,l=>l.add({type:"组长",step:"组长",ref:wake.n,result:"完成"}));
+  }
+  return book(x.dir);
 }
 
 for (const auto of [true,false]) test(`部署轮数 · ${auto ? "卡上授权" : "窗口意图"}失败后执行最后获准重试，再用尽、上报和续跑`,async t=>{
-  const f=deployment(t,auto);
-  fakeLeadActions(f,`if(has('工具失败')) act('收尾',{sha:wake.sha,step:'部署'});
-    else if(has('轮数用完')) report('轮数用完'); else later();`);
-  const x=await open(f);change(x,"failed deploy");await delivery(f,x);await turn(x);
-  if (!auto) {await f.pump(x.dir,l=>!!l.last("合入"));await turn(x,"input","部署");}
-  const l=await f.pump(x.dir,l=>state(l).wait?.level==="部署"), j=began(l,"部署"), result=l.last("部署")!;
+  const f=await deployed.get(auto)!(t), x=auto ? await open(f) : await f.prepare();
+  if (auto) await turn(x);
+  const l=auto ? await f.pump(x.dir,l=>state(l).wait?.level==="部署") : await windowDeployRounds(f,x);
+  const j=began(l,"部署"), result=l.last("部署")!;
   assert.equal(j.length,2);assert.equal(result.ref,j[1].n);assert.equal(event(l,"轮数用完")?.ref,result.n);
   if (!auto) assert.equal(j[1].intent,j[0].intent);else assert.equal(j[1].intent,undefined);
   assert.equal((await query(f,x)).loop.deployReturns,1);

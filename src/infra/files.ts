@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, renameSync, mkdirSync, appendFileSync, openSync, closeSync, rmSync } from "node:fs";
+import { constants, readFileSync, writeFileSync, renameSync, mkdirSync, appendFileSync, openSync, closeSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
@@ -29,13 +29,26 @@ export function ledgerLines<T>(path:string) {
 }
 export const jsonLines = <T>(path: string): T[] => (ifPresent(() => readText(path)) || "").split("\n").filter(Boolean).map(s => JSON.parse(s));
 export class BusyError extends Error {}
+const busy=()=>new BusyError("任务正在处理，请稍后重试");
+const releaseFd=(fd:number)=>Object.assign(()=>closeSync(fd),{fd});
 // 锁跟随打开的 fd；最后一个持有者退出才释放，不能 unlink 锁文件。
 export function lock(path: string, waitMs = 0) {
-  const fd = openSync(path,"a",0o600), mac = process.platform === "darwin", secs = String(Math.ceil(waitMs/1000));
-  const {status,error,stderr} = spawnSync(mac ? "/usr/bin/lockf" : "flock",mac ? ["-s","-t",secs,"3"] : ["-E","75","-w",secs,"3"],
+  const mac=process.platform==="darwin";
+  if (mac) {
+    // Darwin 的 O_EXLOCK (sys/fcntl.h) 与 lockf 使用同一 BSD 文件锁；无竞争时不启动进程。
+    const {O_WRONLY,O_APPEND,O_CREAT,O_NONBLOCK}=constants;
+    try {return releaseFd(openSync(path,O_WRONLY|O_APPEND|O_CREAT|O_NONBLOCK|0x0020,0o600));}
+    catch(e) {
+      const code=(e as NodeJS.ErrnoException).code;
+      if (code==="EAGAIN" || code==="EWOULDBLOCK") {if (waitMs<=0) throw busy();}
+      else if (code!=="ENOTSUP" && code!=="EOPNOTSUPP" && code!=="EINVAL") throw e;
+    }
+  }
+  const fd=openSync(path,"a",0o600), secs=String(Math.ceil(waitMs/1000));
+  const {status,error,stderr}=spawnSync(mac ? "/usr/bin/lockf" : "flock",mac ? ["-s","-t",secs,"3"] : ["-E","75","-w",secs,"3"],
     {stdio:["ignore","ignore","pipe",fd]});
-  if (status === 0) return Object.assign(() => closeSync(fd), {fd});
-  closeSync(fd); if (status === 75) throw new BusyError("任务正在处理，请稍后重试"); throw error || new Error("不能取得文件锁："+stderr);
+  if (status===0) return releaseFd(fd);
+  closeSync(fd); if (status===75) throw busy(); throw error || new Error("不能取得文件锁："+stderr);
 }
 export function withLock<T>(path: string, action: () => T, waitMs = 2000): T {
   const release = lock(path,waitMs);

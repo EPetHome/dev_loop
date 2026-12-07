@@ -1,28 +1,36 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { basename, isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 
 const ownerKey = "DEV_LOOP_FIXTURE_OWNER";
 const ownerId = (base: string) => Buffer.from(base).toString("base64url");
 export const fixtureOwner = (base: string) => ({[ownerKey]: ownerId(base)});
 
+const psOptions={encoding:"utf8" as const,maxBuffer:32*1024*1024};
+const tableArgs=["-axww","-o","pid=,ppid=,pgid=,stat=,command="];
+const envArgs=[process.platform==="darwin" ? "-axwwE" : "axwwe","-o","pid=,command="];
+const psAsync=promisify(execFile);
+async function scan(args:string[]) {
+  try {return (await psAsync("ps",args,psOptions)).stdout.split("\n");}
+  catch(e) {throw new Error(`自检无法读取进程表：${(e as NodeJS.ErrnoException).code || "ps 失败"}`);}
+}
 function ps(args: string[]) {
-  const result = spawnSync("ps", args, {encoding: "utf8", maxBuffer: 32 * 1024 * 1024});
+  const result = spawnSync("ps", args, psOptions);
   // 带环境的扫描只提取归属标记，不把宿主环境带进诊断。
   if (result.status !== 0) throw new Error(`自检无法读取进程表：${result.error?.message || result.status}`);
   return result.stdout.split("\n");
 }
 
-function processTable() {
-  const rows = ps(["-axww", "-o", "pid=,ppid=,pgid=,stat=,command="]).flatMap(line => {
+function processTable(plain=ps(tableArgs),environment=ps(envArgs)) {
+  const rows = plain.flatMap(line => {
     const row = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
     if (!row || row[4].startsWith("Z")) return []; // 僵尸已退出，没有可结束的命令。
     const [, pid, ppid, pgid, stat, command] = row;
     return [{pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), stat, command}];
   });
   const marker = new RegExp(`(?:^|\\s)${ownerKey}=([\\w-]+)(?=$|\\s)`);
-  const marked = new Map(ps([process.platform === "darwin" ? "-axwwE" : "axwwe", "-o", "pid=,command="])
-    .flatMap(line => {
+  const marked = new Map(environment.flatMap(line => {
       const row = line.match(/^\s*(\d+)\s+(.*)$/);
       return row && marker.test(row[2]) ? [[Number(row[1]), row[2]] as const] : [];
     }));
@@ -59,11 +67,15 @@ function kill(pid: number) {
 }
 
 export async function stopFixtureProcesses(base: string) {
-  const deadline = Date.now() + 2000;
+  let deadline:number|undefined;
   for (;;) {
-    const table = processTable(), targets = scope(base, table);
+    // 归属扫描不阻塞同文件其他真实 worker 的收报；没有本用例归属标记时不重复读取纯进程表。
+    const environment=await scan(envArgs), ownedMarker=new RegExp(`(?:^|\\s)${ownerKey}=${ownerId(base)}(?=$|\\s)`);
+    const table=environment.some(line=>ownedMarker.test(line)) ? processTable(await scan(tableArgs),environment) : [];
+    const targets=scope(base,table);
     if (!targets.length) return;
-    if (Date.now() >= deadline) throw residualError(targets);
+    // 进程表在高负载下可能读得慢，不能在给已核对归属的首批进程发信号前就耗尽退出时限。
+    if (deadline!==undefined && Date.now()>=deadline) throw residualError(targets);
     const owned = new Set(targets.map(p => p.pid));
     for (const pgid of new Set(targets.map(p => p.pgid))) {
       const group = table.filter(p => p.pgid === pgid);
@@ -71,6 +83,7 @@ export async function stopFixtureProcesses(base: string) {
       if (pgid > 1 && group.every(p => owned.has(p.pid))) kill(-pgid);
       else for (const p of group.filter(p => owned.has(p.pid))) kill(p.pid);
     }
+    deadline ??= Date.now()+2000;
     await delay(15);
   }
 }

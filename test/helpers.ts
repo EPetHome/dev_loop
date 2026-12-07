@@ -1,7 +1,8 @@
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, appendFileSync, chmodSync, cpSync, rmSync, realpathSync, existsSync, watch, constants } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, appendFileSync, chmodSync, cpSync, rmSync, realpathSync, existsSync, watch, constants } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { execFileSync, execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { after } from "node:test";
@@ -9,10 +10,11 @@ import { fixtureMarker } from "./fixture-process.mjs";
 import { cliDriver } from "./fixture-driver.ts";
 import { configureFixtureHost } from "./fixture-host.ts";
 import { assertNoFixtureProcesses, fixtureOwner, stopFixtureProcesses } from "./fixture-cleanup.ts";
-import { Ledger, ledgerFile } from "../src/core/store.ts";
-import { report } from "../src/core/view.ts";
-import { binding, evidence } from "../src/core/inputs.ts";
-import { state } from "../src/core/state.ts";
+import { Ledger, ledgerFile, type Task } from "../src/core/store.ts";
+import { report, publish } from "../src/core/view.ts";
+import { binding, evidence, requireGate } from "../src/core/inputs.ts";
+import { leadWork, pendingStarts, programWork, state } from "../src/core/state.ts";
+import assert from "node:assert/strict";
 import { tick } from "../src/cli/tick.ts";
 import { alive } from "../src/infra/exec.ts";
 process.env.LOOP_CAFFEINATE_CMD=""; // 装定时与宿主防睡眠不是这些隔离用例的职责。
@@ -32,6 +34,7 @@ export function writeFixtureScript(file:string,interpreter:"sh"|"node",body:stri
 }
 const fixtureBases = new Set<string>();
 let compileCache: string|undefined, seedRoot:string|undefined, seedKey:string|undefined;
+
 const copy=(src:string,dst:string)=>cpSync(src,dst,{recursive:true,mode:constants.COPYFILE_FICLONE});
 const fixtureTmp = (tasks: string) => join(dirname(tasks), "tmp");
 const execAsync = promisify(execFile);
@@ -42,7 +45,27 @@ after(() => {
     for (const dir of [compileCache,seedRoot]) if (dir) rmSync(dir,{recursive:true,force:true});
   }
 });
-export function fixture(t:{after(f:()=>any):any}, options:{test?:string;reviewer?:string;config?:any;card?:any;cliTimeoutMs?:number;tasksName?:string;pollMs?:number;publicBin?:boolean;reuseCli?:boolean}={}) {
+type Lifetime={after(f:()=>any):any};
+type FixtureOptions={test?:string;reviewer?:string;config?:any;card?:any;cliTimeoutMs?:number;tasksName?:string;pollMs?:number;publicBin?:boolean;reuseCli?:boolean};
+type CheckedSeed={snapshot:string;task:Task};
+function restoreSeed(seed:CheckedSeed,repo:string,root:string) {
+  const {task:old,snapshot}=seed, id=old.executionId+"-"+randomUUID().slice(0,8), dir=join(root,id);
+  const relocate=(text:string)=>text.replaceAll(old.dir,dir).replaceAll(old.repo,repo);
+  copy(join(snapshot,"repo"),repo);copy(join(snapshot,"task"),dir);
+  // 每份副本有自己的对象库、索引及工作区；绝不让 Git 跟回种子目录。
+  const admin=join(repo,".git","worktrees");
+  for (const name of readdirSync(admin)) {
+    const pointer=join(admin,name,"gitdir"), marker=relocate(readFileSync(pointer,"utf8").trimEnd());
+    assert(marker.startsWith(dir+"/") && marker.endsWith("/.git"));
+    write(pointer,marker+"\n");write(marker,relocate(readFileSync(marker,"utf8")));
+  }
+  const rows=new Ledger(dir).rows.map(({owner,...r})=>r);
+  write(ledgerFile(dir),rows.map(r=>JSON.stringify(r,(_key,value)=>typeof value!=="string" ? value : value===old.executionId ? id : relocate(value))).join("\n")+"\n");
+  const book=new Ledger(dir);
+  publish(book);
+  return book.task;
+}
+export function fixture(t:Lifetime,options:FixtureOptions={},seed?:CheckedSeed) {
   // 同一测试文件反复开 CLI；只给这些子进程复用 Node 的临时编译缓存。
   if (!process.env.NODE_COMPILE_CACHE && process.env.NODE_DISABLE_COMPILE_CACHE !== "1") {
     compileCache ??= mkdtempSync(join(tmpdir(), "dev-loop-compile-"));
@@ -67,7 +90,8 @@ export function fixture(t:{after(f:()=>any):any}, options:{test?:string;reviewer
   const card=join(repo,"card.json");
   const command=options.test ?? 'printf "test\\n" >> "$LOOP_TASK_DIR/order"; if [ -r src/app.txt ]; then while IFS= read -r line || [ -n "$line" ]; do case "$line" in *bad*) echo "Error: failed app"; exit 1;; esac; done < src/app.txt; fi';
   const raw={version:1,name:"one",nature:"开发",base:"dev",target:"dev",host:"pi",flow:["开发评审","测试"],tasks:[{name:"task",prompt:"prompt.md",scope:["src/**"],test:command}],acceptance:"criteria.md",...options.card};
-  if (seedRoot) copy(seedRoot,repo); else {
+  const initial=seed && restoreSeed(seed,repo,root);
+  if (!seed && seedRoot) copy(seedRoot,repo); else if (!seed) {
     git("init","--template=","-b","dev");
     appendFileSync(join(repo,".git","config"),"\n[user]\n\tname = Loop Test\n\temail = loop-test@example.invalid\n");
     write(join(repo,"src/app.txt"),"good\n");write(join(repo,"outside.txt"),"protected\n");write(join(repo,"prompt.md"),"实现 good；不要改 scope 外文件。\n");write(join(repo,"criteria.md"),"A1. 操作：读取 app\n预期：good\n");
@@ -78,7 +102,7 @@ const l=new Ledger(process.env.LOOP_TASK_DIR), wake=l.rows.find(r=>r.n===Number(
 console.log(JSON.stringify(leadCommand(['组长','稍后','--json',JSON.stringify({minutes:120,reason:'夹具不处理无关事件',for:wake.events})])));
 `);
   }
-  if (key!==seedKey) {
+  if (!seed && key!==seedKey) {
     writeFixtureScript(join(repo,"reviewer.sh"),"sh",'printf "review\\n" >> "$LOOP_TASK_DIR/order"\n'+(options.reviewer || "printf '%s' "+sq(PASS))+"\n");
     write(join(repo,".autoreview.json"),JSON.stringify({reviewerCmd:"reviewer.sh",localFiles:["local.txt"],lead:{cmd:"idle-lead.cjs"},inboxIntervalMs:100,windowStartupSec:12,...options.config}));
     write(card,JSON.stringify(raw));
@@ -95,6 +119,7 @@ console.log(JSON.stringify(leadCommand(['组长','稍后','--json',JSON.stringif
   const invoke=(entry:string,args:string[],cwd=repo,extraEnv:NodeJS.ProcessEnv={})=>execAsync(NODE,[join(ROOT,entry),...args],execOptions(cwd,extraEnv));
   const cli=(args:string[],cwd=repo,extraEnv:NodeJS.ProcessEnv={})=>options.publicBin
     ? execAsync(join(ROOT,"bin/loop"),args,execOptions(cwd,{...extraEnv,LOOP_NODE:NODE})) : invoke("src/cli/main.ts",args,cwd,extraEnv);
+  const initialPreload=env.NODE_OPTIONS;
   if (options.reuseCli!==false && !options.publicBin) driver=cliDriver(repo,env);
   const childCall=async(args:string[],cwd=repo,extraEnv:NodeJS.ProcessEnv={})=>{const r=await cli([...args,"--json"],cwd,extraEnv);return JSON.parse(r.stdout || "null");};
   const call=(args:string[],cwd=repo,extraEnv:NodeJS.ProcessEnv={})=>driver && !driver.busy && !extraEnv.NODE_OPTIONS
@@ -109,8 +134,15 @@ console.log(JSON.stringify(leadCommand(['组长','稍后','--json',JSON.stringif
     if(r.errors.length)throw new Error(JSON.stringify(r.errors));
     return r;
   };
+  const advanceFixture=async()=>{
+    // 热 CLI 宿主内跑同一个 tick；避免同文件的别的用例等本轮同步 Git/ps。有故障预加载的调度照原路径。
+    if (!driver || env.NODE_OPTIONS!==initialPreload) {pulse();return;}
+    const r=await call(["tick","--all"]);
+    if(r.errors.length)throw new Error(JSON.stringify(r.errors));
+  };
   return {base,repo,root,card,raw,git,env,cli,call,childCall,proc,pulse,serve,
     async prepare() {
+      if (initial) return initial;
       if (driver) {
         const {taskDir,executionId}=await call(["启动",card]);await call(["准备",executionId]);
         return new Ledger(taskDir).task;
@@ -118,7 +150,7 @@ console.log(JSON.stringify(leadCommand(['组长','稍后','--json',JSON.stringif
       const {stdout}=await invoke("test/fixture-cli.ts",["prepare",card]);
       return new Ledger(JSON.parse(stdout).taskDir).task;
     },
-    async pump(dir:string,pick:(l:Ledger)=>boolean,{pulse:advance=()=>pulse(), idleMs=stallMs}:
+    async pump(dir:string,pick:(l:Ledger)=>boolean,{pulse:advance=advanceFixture, idleMs=stallMs}:
       {pulse?:()=>void|Promise<void>; idleMs?:number}={}) {
       // 多步恢复按“多久没进展”失败，而不是把排队、回退、重跑及释放压进一次短超时。
       const deadline=performance.now()+pumpLimitMs, path=ledgerFile(dir);
@@ -131,10 +163,15 @@ console.log(JSON.stringify(leadCommand(['组长','稍后','--json',JSON.stringif
           if (step!==progress) {progress=step;lastChange=now;}
           if (now>=deadline || now-lastChange>=idleMs) break;
           // 有新事实就即时调度；仅为进程未落账便退出保留低频真实探测。
-          if (lastSeq!==l.rows.length || now-lastProbe>=300) {
+          const changed=lastSeq!==l.rows.length;
+          if (changed || now-lastProbe>=300) {
             lastSeq=l.rows.length;lastProbe=now;
-            const {running,queued}=state(l,false);
-            if (!queued && (!running || running.intent && !alive(running.owner))) await advance();
+            const pending=pendingStarts(l), {running,queued}=programWork(l,pending);
+            if (!queued && (!running || running.intent && !alive(running.owner))) {
+              // 仅有一个仍活着的组长且账本没变化时，不反复做 Git/投影；真实退出仍由下一次探测接管。
+              const {leadRunning,leadQueued}=changed ? {} : leadWork(l,pending);
+              if (!leadRunning && !leadQueued) await advance();
+            }
           }
           if (generation!==observed) continue;
           // 账本写入立即推进；没写账本就退出的进程及外部就绪文件由低频探测接住。
@@ -148,6 +185,46 @@ console.log(JSON.stringify(leadCommand(['组长','稍后','--json',JSON.stringif
       throw new Error("tick 未到预期："+readFileSync(path,"utf8").slice(-4300)+(existsSync(join(dir,"worker.log")) ? readFileSync(join(dir,"worker.log"),"utf8").slice(-2000) : ""));
     }
   };
+}
+// 只复用通过真实入口生成的检查前置状态，不复制任何正在运行的窗口、worker 或收尾结果。
+export function checkedFixture(options:FixtureOptions={},configure?:(f:ReturnType<typeof fixture>)=>void,stage:"复测"|"评审"|"阻断评审"="评审") {
+  let saved:Promise<CheckedSeed>|undefined, snapshot:string|undefined;
+  after(()=>{if(snapshot)rmSync(snapshot,{recursive:true,force:true});});
+  const build=async()=>{
+    const cleanup:(()=>any)[]=[], f=fixture({after:fn=>cleanup.push(fn)},options);
+    try {
+      configure?.(f);
+      const task=await f.prepare();write(join(task.worktree,"src/app.txt"),"checked fixture change\n");
+      const {commit}=await f.call(["交付"],task.worktree,{LOOP_TASK_DIR:task.dir,LOOP_ROLE:"development"});
+      if (stage==="复测") await f.call(["复测",task.executionId]);
+      else await fixtureChecks(f,task);
+      const book=new Ledger(task.dir);
+      if (stage==="评审") assert.equal(requireGate(book,commit).unverified,false);
+      else {
+        const test=book.last("复测"), review=book.last("评审");
+        assert.deepEqual([test?.check?.result,test?.sha],["通过",commit]);
+        if (stage==="阻断评审") {assert(review?.blocker && review.sha===commit);assert.throws(()=>requireGate(book,commit),/放行资格不足/);}
+        else assert.equal(review,undefined);
+      }
+      assert.deepEqual(pendingStarts(book),[]);
+      assert(!book.last("窗口") && !book.last("合入") && !book.last("释放"));
+      snapshot=mkdtempSync(join(tmpdir(),"dev-loop-checked-"));
+      copy(f.repo,join(snapshot,"repo"));copy(task.dir,join(snapshot,"task"));
+      return {snapshot,task};
+    } finally {for (const close of cleanup) await close();}
+  };
+  return async(t:Lifetime,cli:Pick<FixtureOptions,"publicBin">={})=>fixture(t,{...options,...cli},await (saved ??= build()));
+}
+// 非被测的寻常检查走公开命令和同一真实 CLI 宿主；故障、调度及重跑仍由用例驱动 child worker。
+export async function fixtureChecks(f:ReturnType<typeof fixture>,x:Task) {
+  await f.call(["复测",x.executionId]);
+  await f.call(["评审",x.executionId]);
+}
+export async function fixtureWindow(f:ReturnType<typeof fixture>,x?:Task) {
+  x ??= await f.prepare();
+  await f.call(["开窗口",x.executionId]);
+  await until(x.dir,()=>state(new Ledger(x!.dir),false).busy,Boolean);
+  return x;
 }
 function installLead(f:ReturnType<typeof fixture>,interpreter:"sh"|"node",script:string,config:object) {
   const name=interpreter==="node" ? "fake-lead.cjs" : "fake-lead.sh", file=join(f.repo,name), path=join(f.repo,".autoreview.json");
@@ -187,11 +264,22 @@ export function changedPromptRunner(f: ReturnType<typeof fixture>) {
   return f.serve(join(root,"src/cli/main.ts"));
 }
 export async function until<T>(dir:string,get:()=>T,ready:(v:T)=>boolean,file?:string,timeoutMs=5000):Promise<T> {
-  const deadline=Date.now()+timeoutMs; let interval=15;
-  while(Date.now()<deadline) {
-    try {const v=get();if(ready(v))return v;}catch(e){if((e as NodeJS.ErrnoException).code!=="ENOENT")throw e;}
-    await delay(interval);interval=Math.min(80,interval+10);
-  }
+  const deadline=Date.now()+timeoutMs, path=ledgerFile(dir);
+  let interval=15, notify:(()=>void)|undefined;
+  const watcher=existsSync(path) ? watch(path,()=>notify?.()) : undefined;
+  try {
+    while(Date.now()<deadline) {
+      try {const v=get();if(ready(v))return v;}catch(e){if((e as NodeJS.ErrnoException).code!=="ENOENT")throw e;}
+      if (!watcher) await delay(interval);
+      else await new Promise<void>(resolve=>{
+        const timer=setTimeout(done,Math.min(interval,Math.max(0,deadline-Date.now())));
+        function done(){clearTimeout(timer);notify=undefined;resolve();}
+        notify=done;
+      });
+      // 有账本就按新事实立即唤醒；没有落账的进程退出等事实仍定期真实核对。
+      interval=Math.min(watcher ? 225 : 80,interval*2);
+    }
+  } finally {watcher?.close();}
   throw new Error("等不到："+(file || dir));
 }
 const directEnv=(dir:string)=>({

@@ -42,9 +42,13 @@ export function fakeWindow() {
     read=rows.length;
   };
   // 真窗口进程、扩展和通知不变；夹具响应文件变动，不空转频繁查 Git / PID。
-  watch(dir,(_event,file)=>{
-    if (file==="window-control.jsonl") control();
-    if (file==="ledger.jsonl") refresh?.();
+  const controls=join(dir,"window-control.jsonl");appendFileSync(controls,"");
+  watch(controls,()=>control());
+  let refreshPending=false;
+  watch(join(dir,"ledger.jsonl"),()=>{
+    if (refreshPending) return;
+    refreshPending=true;
+    setImmediate(()=>{refreshPending=false;refresh?.();});
   });
   control();refresh?.();
   setInterval(control,250).unref();

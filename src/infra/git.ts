@@ -77,9 +77,13 @@ export function checkPin(cwd: string, commit: string, allowed: string[] = [], en
 }
 export const changes = (cwd: string, unstagedOnly = false) => [...new Set(status(cwd).filter(s => !unstagedOnly || s[1] !== " ").map(line => line.slice(3)))];
 export const changedSince = (cwd: string, base: string, ref = "HEAD") => paths(git(cwd, ["diff", "--no-renames", "--name-only", "-z", base, ref, "--"]));
-export function releaseChanges(cwd: string): string[] {
-  const options = ["-c", "core.fsmonitor=false"], dirty = new Set(status(cwd, options).map(line => line.slice(3)));
-  const marked = paths(git(cwd,[...options,"ls-files","-v","-z"])).filter(line=>/^[a-zS] /.test(line)); if (!marked.length) return [...dirty];
+export function checkoutChanges(cwd: string) {
+  const options=["-c","core.fsmonitor=false"], entries=status(cwd,options), dirty=new Set(entries.map(line=>line.slice(3)));
+  // 以真实索引的 XY 状态做暂存核对；临时索引只补隐藏路径，不改变暂存判定。
+  const staged=entries.filter(line=>line[0]!==" " && line[0]!=="?").map(line=>line.slice(3));
+  const unstaged=entries.filter(line=>line[1]!==" ").map(line=>line.slice(3));
+  const result=()=>({dirty:[...dirty],staged,unstaged});
+  const marked = paths(git(cwd,[...options,"ls-files","-v","-z"])).filter(line=>/^[a-zS] /.test(line)); if (!marked.length) return result();
   options.push("-c","core.splitIndex=false","-c","core.ignoreStat=false");
   const full = [...options,"-c","core.sparseCheckout=false"], scratch = mkdtempSync(join(tmpdir(),"loop-release-index-")),
     env = {GIT_INDEX_FILE:join(scratch,"index")};
@@ -92,5 +96,6 @@ export function releaseChanges(cwd: string): string[] {
     else skipped.clear();
     const omitted = skipped.size ? new Set(paths(git(cwd,[...options,"ls-files","-z"],env))) : undefined;
     for (const line of lines) if (!(line.startsWith(" D ") && skipped.has(line.slice(3)) && omitted?.has(line.slice(3)))) dirty.add(line.slice(3));
-  } finally { rmSync(scratch, {recursive:true,force:true}); } return [...dirty];
+  } finally { rmSync(scratch, {recursive:true,force:true}); } return result();
 }
+export const releaseChanges=(cwd:string)=>checkoutChanges(cwd).dirty;

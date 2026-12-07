@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fixture, fakeLead, fakeLeadActions, until, write, writeFixtureScript, NODE, ROOT, sq } from "./helpers.ts";
 import { locked, Ledger, type Entry } from "../src/core/store.ts";
 import { tick } from "../src/cli/tick.ts";
-import { budget, leadDecision, origins, recheckReady, used } from "../src/core/lead.ts";
+import { budget, leadAction, leadDecision, leadOutcome, origins, recheckReady, startLead, used } from "../src/core/lead.ts";
 import { inputPath, inputsByHash } from "../src/core/input-store.ts";
 import { state } from "../src/core/state.ts";
 import { alive, identity, signalProcess } from "../src/infra/exec.ts";
@@ -40,6 +40,13 @@ async function runWake(f:Fixture,dir:string,now?:number) {
 }
 const queue=(dir:string,...actions:[string,object][])=>write(join(dir,requests),actions.map(([a,p])=>a+"\t"+JSON.stringify(p)).join("\n")+"\n");
 const reason=(...ids:number[])=>({reason:"依据账本记录",for:ids});
+// 动作组合只需要已登记的现场；进程被杀、超时、调用失败、会话和至少一次真实叫醒仍用真实子进程核对。
+function applyAtWake(dir:string,trigger:Entry,...requests:[string,object][]) {
+  const started=locked(dir,l=>startLead(l,l.add({type:"调度",step:"组长",events:[trigger.n]})));
+  for (const [action,params] of requests) leadAction(dir,started.n,action,params);
+  return locked(dir,l=>l.add({type:"组长",step:"组长",ref:started.n,
+    ...leadOutcome(l,started,{result:{code:0,killed:false,stdout:"",stderr:"",output:""},error:undefined,log:undefined,value:{durationMs:0,session:started.session,tokens:undefined,inputHashes:undefined}})}));
+}
 const reopen=(...ids:number[])=>({mode:"窗口",...reason(...ids)});
 const escalate=(...ids:number[])=>({wait:"轮数用完",question:"是否加一轮？",options:["加轮","保留现场"],recommend:"加轮",impact:"后续检查",rows:ids,...reason(...ids)});
 const afterMinutes=(r:Entry,value:number)=>Date.parse(r.at)+value*minute;
@@ -117,11 +124,10 @@ test("A3 只接受冻结任务单整句，拒绝无引用、半句和开工后�
 });
 
 test("A4 拒绝旧现场的复测重跑和已有结论的评审重跑",async t=>{
-  const f=fixture(t); fakeLead(f,dispatch); const {dir}=await prepared(f), sha=deliver(dir);
+  const f=fixture(t);const {dir}=await prepared(f), sha=deliver(dir);
   locked(dir,l=>{checkRow(l,"复测","通过");checkRow(l,"评审","必修",{value:{items:["问题"],itemNumbers:[1]}});});
   const e=event(dir,"工具失败",{sha});
-  queue(dir,["重跑",{step:"复测",sha:f.git("rev-parse","HEAD^"),...reason(e.n)}],["重跑",{step:"评审",sha,...reason(e.n)}]);
-  assert.equal((await runWake(f,dir)).result,"空转");
+  assert.equal(applyAtWake(dir,e,["重跑",{step:"复测",sha:"0".repeat(40),...reason(e.n)}],["重跑",{step:"评审",sha,...reason(e.n)}]).result,"空转");
   assert.deepEqual(refusals(book(dir)).map(r=>r.error),["现场已变化","评审已有结论"]);
 });
 
@@ -132,8 +138,9 @@ test("A5 加轮写一轮和信号快照，超出组长额度拒绝",async t=>{
     const r=locked(dir,l=>checkRow(l,"评审","必修",{value:{items:["位置：src/app.txt:1 类别：①"],itemNumbers:[5],unfixed:[5]}}));
     add(dir,{type:"发回",step:"评审",ref:r.n,count:1});
     const e=event(dir,"轮数用完",{sha,ref:r.n,level:"评审"});
-    queue(dir,["加轮",{level:"评审",sha,signal:"换做法后加轮",...reason(e.n)}]);
-    assert.equal((await runWake(f,dir)).result,i<2 ? "完成" : "空转");
+    const action=["加轮",{level:"评审",sha,signal:"换做法后加轮",...reason(e.n)}] as [string,object];
+    const result=i===0 ? (queue(dir,action),await runWake(f,dir)) : applyAtWake(dir,e,action);
+    assert.equal(result.result,i<2 ? "完成" : "空转");
   }
   const l=book(dir), added=l.rows.filter(r=>r.type==="加轮");
   assert.deepEqual(added.map(r=>[r.count,r.by,r.signal]),[[1,"组长","换做法后加轮"],[1,"组长","换做法后加轮"]]);
@@ -311,15 +318,15 @@ test("D2 单次到点杀进程计超时；失败复测的 T10 重跑每个交付
 });
 
 test("D6 部署最后一轮重试须等失败落账，才可上报轮数用完",async t=>{
-  const f=fixture(t,{config:{limits:{部署:{maxRepairs:1}}}}); fakeLead(f,dispatch);
+  const f=fixture(t,{config:{limits:{部署:{maxRepairs:1}}}});
   const {dir}=await prepared(f), sha=deliver(dir);
   const fail=()=>add(dir,{type:"部署",sha,result:"失败",kind:"重试"});
   fail();
   add(dir,{type:"组长动作",action:"收尾",params:{step:"部署"},sha,by:"组长"}); // 只喂动作事实，不执行收尾。
-  const e=event(dir,"轮数用完",{level:"部署",sha}); queue(dir,["上报",escalate(e.n)]);
+  const e=event(dir,"轮数用完",{level:"部署",sha});
   assert.equal(used(state(book(dir),false),"部署"),1);
-  assert.equal((await runWake(f,dir)).result,"空转");assert.equal(refusals(book(dir)).at(-1)?.error,"当前已无需加轮");
+  assert.equal(applyAtWake(dir,e,["上报",escalate(e.n)]).result,"空转");assert.equal(refusals(book(dir)).at(-1)?.error,"当前已无需加轮");
   fail();
-  assert.equal((await runWake(f,dir)).result,"完成");assert.equal(book(dir).last("等本人")?.level,"部署");
+  assert.equal(applyAtWake(dir,e,["上报",escalate(e.n)]).result,"完成");assert.equal(book(dir).last("等本人")?.level,"部署");
 });
 }

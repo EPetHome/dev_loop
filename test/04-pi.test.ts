@@ -9,9 +9,15 @@ import { Ledger, locked, type Entry, type Task } from "../src/core/store.ts";
 import { binding } from "../src/core/inputs.ts";
 import { alive, identity } from "../src/infra/exec.ts";
 import { maybe } from "../src/infra/files.ts";
-import { fixture as makeFixture, write, writeFixtureScript, until, PASS, sq } from "./helpers.ts";
+import { fixture as makeFixture, checkedFixture, write, writeFixtureScript, until, PASS, sq } from "./helpers.ts";
 
 const fixture=(t:Parameters<typeof makeFixture>[0],options:Parameters<typeof makeFixture>[1]={})=>makeFixture(t,{...options,reuseCli:true});
+const completedFixture=checkedFixture(), retestedFixture=checkedFixture({},undefined,"复测");
+const deployFixture=checkedFixture({config:{deploy:{cmd:"deploy.sh",check:"check.sh",rollback:"rollback.sh"}}},f=>{
+  writeFixtureScript(join(f.repo,"deploy.sh"),"sh",'printf "%s" "$LOOP_DEPLOY_COMMIT" > "$LOOP_EVIDENCE_DIR/commit"\n');
+  for (const step of ["check","rollback"]) writeFixtureScript(join(f.repo,step+".sh"),"sh","exit 0\n");
+  f.git("add","deploy.sh","check.sh","rollback.sh");f.git("commit","-m","deployment doubles");
+});
 type SessionEntry = {type:string; id:string; parentId:string|null; message?:{role:string;content:string}; details?:number};
 const history = [
   {type:"message",id:"first-turn",parentId:null,message:{role:"user",content:"先实现第一项"}},
@@ -82,12 +88,9 @@ function assertWindow(view: ReturnType<typeof windowView>, task: Task, phase: st
 }
 
 test("N3 A1/A2 · Pi 标题和状态栏从完成变为已合入，与查询一致", async t => {
-  const f = fixture(t), x = await f.prepare(), view = windowView(x);
+  const f = await completedFixture(t), x = await f.prepare(), view = windowView(x);
   const query = async () => (await f.call(["查询", x.executionId, "--brief"])).executions[0];
-  write(join(x.worktree, "src/app.txt"), "done\n");
-  const {commit} = await f.call(["交付"], x.worktree, {LOOP_TASK_DIR: x.dir});
-  await f.call(["复测", x.executionId]);
-  await f.call(["评审", x.executionId]);
+  const {commit}=new Ledger(x.dir).delivery!;
   const {key, tree} = binding(new Ledger(x.dir), commit);
   locked(x.dir, l => l.add({type: "完成", sha: commit, key, boundTree: tree}));
   assert.equal((await query()).loop.phase, "完成");
@@ -134,7 +137,11 @@ test("N3 · Pi 显示等你、本人中止和正在运行的工具", async t => 
 
 const quoteIntents = (l: Ledger) => l.rows.filter(r => r.type === "合入意图");
 const receipt = async (f: ReturnType<typeof fixture>, persist?: typeof appendFileSync) => {
-  const x = await f.prepare(), view = windowView(x, true, persist);
+  const x=await f.prepare(), view=windowView(x,true,persist), {commit}=new Ledger(x.dir).delivery!;
+  return {x,view,commit};
+};
+const receiptBeforeReview = async (f: ReturnType<typeof fixture>) => {
+  const x = await f.prepare(), view = windowView(x, true);
   write(join(x.worktree, "src/app.txt"), "window merge candidate\n");
   const {commit} = await f.call(["交付"], x.worktree, {LOOP_TASK_DIR: x.dir});
   await f.call(["复测", x.executionId]);
@@ -145,13 +152,10 @@ const tickTwice = async (f: ReturnType<typeof fixture>) => {
   for (let i = 0; i < 2; i++) assert.deepEqual(f.pulse().errors, []);
 };
 
-describe("隔离窗口及收尾",{concurrency:2},cases);
+describe("隔离窗口及收尾",{concurrency:1},cases);
 function cases() {
 for (const words of ["部署", "合入、部署", "推送"]) test(`N5 A3 · 窗口说${words}，先合入再执行并显示两个提交号`, async t => {
-  const f = fixture(t, {config: {deploy: {cmd: "deploy.sh", check: "check.sh", rollback: "rollback.sh"}}});
-  writeFixtureScript(join(f.repo, "deploy.sh"), "sh", 'printf "%s" "$LOOP_DEPLOY_COMMIT" > "$LOOP_EVIDENCE_DIR/commit"\n');
-  for (const step of ["check", "rollback"]) writeFixtureScript(join(f.repo, step + ".sh"), "sh", "exit 0\n");
-  f.git("add", "."); f.git("commit", "-m", "deployment doubles");
+  const f = await deployFixture(t);
   const remote = join(f.base, "origin.git"), before = f.git("rev-parse", "dev");
   f.git("init", "--bare", remote); f.git("remote", "add", "origin", remote); f.git("push", "origin", "dev");
   const {x, view, commit} = await receipt(f);
@@ -172,7 +176,7 @@ for (const words of ["部署", "合入、部署", "推送"]) test(`N5 A3 · 窗�
 });
 
 test("N5 A4 · 缺部署脚本只合入，窗口解释未部署且重复原话不执行", async t => {
-  const f = fixture(t), {x, view} = await receipt(f);
+  const f = await completedFixture(t), {x, view} = await receipt(f);
   await complete(f, x);
   view.input("合入、部署");
   const l = await f.pump(x.dir, l => !!l.last("没部署"));
@@ -189,7 +193,7 @@ test("N5 A4 · 缺部署脚本只合入，窗口解释未部署且重复原话�
 });
 
 test("N5 · 推送被拒给出原因，同一句原话不重试，也不释放", async t => {
-  const f = fixture(t), {x, view} = await receipt(f);
+  const f = await completedFixture(t), {x, view} = await receipt(f);
   await complete(f, x);
   view.input("推送");
   const l = await f.pump(x.dir, l => !!l.last("推送"));
@@ -203,7 +207,7 @@ test("N5 · 推送被拒给出原因，同一句原话不重试，也不释放",
 });
 
 test("N4 A1/A3 · 完成后 Pi 原话只触发一次本地合入，窗口显示合入提交", async t => {
-  const f = fixture(t), remote = join(f.base, "remote.git");
+  const f = await completedFixture(t), remote = join(f.base, "remote.git");
   f.git("init", "--bare", remote);
   f.git("remote", "add", "origin", remote);
   f.git("push", "origin", "dev");
@@ -241,7 +245,7 @@ test("N4 A1/A3 · 完成后 Pi 原话只触发一次本地合入，窗口显示�
 });
 
 for (const applied of [true, false]) test(`N4 返修 2 · 合入 worker 在快进${applied ? "后" : "前"}退出，仅补真实结论`, async t => {
-  const f = fixture(t), tipFile = join(f.base, "intended-merge");
+  const f = await completedFixture(t), tipFile = join(f.base, "intended-merge");
   const shim = write(join(f.base, "kill-window-merge.mjs"), `
 import cp from 'node:child_process'; import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
 const spawn=cp.spawn, append=fs.appendFileSync, tipFile=${JSON.stringify(tipFile)};
@@ -295,7 +299,7 @@ test("N4 A2 / N5 A6 · 评审中说合入或部署，通过后旧原话不补成
   const f = fixture(t, {reviewer: `touch "$LOOP_TASK_DIR/review-ready"
 while [ ! -e "$LOOP_TASK_DIR/review-go" ]; do sleep .03; done
 printf '%s' ${sq(PASS)}`});
-  const {x, view, commit} = await receipt(f), before = f.git("rev-parse", "dev");
+  const {x, view, commit} = await receiptBeforeReview(f), before = f.git("rev-parse", "dev");
   const review = f.call(["评审", x.executionId]);
   try {
     await until(x.dir, () => existsSync(join(x.dir, "review-ready")), Boolean);
@@ -319,7 +323,7 @@ printf '%s' ${sq(PASS)}`});
 });
 
 test("N4 A4 / N5 A6 · 完成后表外说法只记窗口原话", async t => {
-  const f = fixture(t), {x, view} = await receipt(f), before = f.git("rev-parse", "dev");
+  const f = await completedFixture(t), {x, view} = await receipt(f), before = f.git("rev-parse", "dev");
   await complete(f, x);
   const others = ["合入吧", "先别合入", "部署一下", "先别部署", "合入,部署"];
   for (const text of others) view.input(text);
@@ -334,8 +338,7 @@ test("N4 A4 / N5 A6 · 完成后表外说法只记窗口原话", async t => {
 });
 
 test("N4 · 未答提问不认收尾原话；Esc 中止时的原话不追认",  async t => {
-  const f = fixture(t), {x, view} = await receipt(f), before = f.git("rev-parse", "dev");
-  await f.call(["评审", x.executionId]);
+  const f = await completedFixture(t), {x, view} = await receipt(f), before = f.git("rev-parse", "dev");
   assertWindow(view, x, "收尾中"); // 调度还没记「完成」，窗口不提前显示可合入。
   await complete(f, x);
   await f.call(["提问", "请本人确认"], x.worktree, {LOOP_TASK_DIR: x.dir});
@@ -358,7 +361,7 @@ test("N4 · 未答提问不认收尾原话；Esc 中止时的原话不追认",  
 });
 
 test("N4 复审 1 · 合入进程未退出时 tick 不下结论，快进后只补原提交号", async t => {
-  const f = fixture(t), {x, view, commit} = await receipt(f), before = f.git("rev-parse", "dev");
+  const f = await completedFixture(t), {x, view, commit} = await receipt(f), before = f.git("rev-parse", "dev");
   await complete(f, x);
   const ready = join(f.base, "git-holds-ref"), go = join(f.base, "allow-git"), hooks = join(f.base, "hooks");
   // Git 自己在更新本地 dev 前通知 prepared。暂停的是这一笔真实的引用事务。
@@ -406,7 +409,7 @@ exit 0
 } // 修改进程内 fs 的两例仍串行，不与窗口用例重叠。
 
 for (const how of ["缺换行","截断 UTF-8 后已有后续对话"]) test(`N4 复审 2 · Pi 会话写满时不记送达，恢复后实际重发一次（${how}）`, async t => {
-  const f = fixture(t);
+  const f = await retestedFixture(t);
   let full = true, attempts = 0;
   const {x, view, commit} = await receipt(f, (file, bytes) => {
     attempts++;
@@ -457,7 +460,7 @@ for (const how of ["缺换行","截断 UTF-8 后已有后续对话"]) test(`N4 �
 });
 
 test("N4 A5 · 伪造完成遭合入工具拒绝，窗口说明原因且查询报缺证据", async t => {
-  const f = fixture(t), {x, view, commit} = await receipt(f), before = f.git("rev-parse", "dev");
+  const f = await retestedFixture(t), {x, view, commit} = await receipt(f), before = f.git("rev-parse", "dev");
   const fake = locked(x.dir, l => l.add({type: "完成", sha: commit}));
   view.input("合入");
   const l = await f.pump(x.dir, l => !!l.last("合入") || !!l.last("评审"));

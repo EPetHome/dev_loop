@@ -46,7 +46,8 @@ export interface Entry extends Partial<Job>, Partial<Outcome> {
   sent?:number[]; ending?:string; aborted?:boolean; context?:number; error?:string; level?:RoundLevel; count?:number;
   event?:string; events?:number[]; action?:LeadAction; params?:any; reason?:string; for?:number[]; by?:string;
   closes?:number; quotes?:LeadQuote[]; signal?:string; until?:number; wake?:number; session?:number; promptHash?:string; rows?:number[]; notice?:boolean;
-  task?:Task; batch?:string[]; deps?:string[]; limit?:number; instruction?:string; stopGuard?:string; resumeStop?:number; proof?:Hashes; boundTree?:string;
+  task?:Task; batch?:string[]; deps?:string[]; limit?:number; instruction?:string; stopGuard?:string; resumeStop?:number; resumeWait?:number;
+  retryOf?:number; proof?:Hashes; boundTree?:string;
   channel?:"dev-hook"|"review-auto";
 }
 export const ledgerFile = (dir:string) => join(dir,"ledger.jsonl");

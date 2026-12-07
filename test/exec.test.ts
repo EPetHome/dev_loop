@@ -1,8 +1,27 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
+import { closeSync, mkdtempSync, openSync, rmSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { alive, identity, retireGroup, signalProcess, childExec } from "../src/infra/exec.ts";
+import { BusyError, lock } from "../src/infra/files.ts";
+
+test("文件锁与既有外部入口互斥，保留跨进程和 fd 生命周期", t => {
+  const dir=mkdtempSync(join(tmpdir(),"dev-loop-lock-test-")), path=join(dir,"card.lock"), mac=process.platform==="darwin";
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const legacy=(fd?:number)=>childProcess.spawnSync(mac ? "/usr/bin/lockf" : "flock",
+    [...(mac ? ["-s","-t","0"] : ["-E","75","-w","0"]),...(fd===undefined ? [...(mac ? ["-k"] : []),path,"/usr/bin/true"] : ["3"])],
+    {stdio:["ignore","ignore","pipe",...(fd===undefined ? [] : [fd])]}).status;
+  const release=lock(path);
+  try {assert.equal(legacy(),75);assert.throws(()=>lock(path),BusyError);}
+  finally {release();}
+  const fd=openSync(path,"a");
+  try {assert.equal(legacy(fd),0);assert.throws(()=>lock(path),BusyError);}
+  finally {closeSync(fd);}
+  assert.equal(legacy(),0);lock(path)();
+});
 const p = {pid: 700001, startedAt: "test process identity"};
 /** 只替换系统调用，不制造真实僵尸或向假 PID 发信号；稳定复现 macOS EPERM。 */
 function mockPs(t: TestContext, stat: string | Error) {

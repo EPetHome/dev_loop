@@ -5,8 +5,9 @@ import { join, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { changedPromptRunner, fixture as makeFixture, fakeLeadActions, until, write, sq, MUST, PASS, getJson, ROOT, NODE, writeFixtureScript } from "./helpers.ts";
+import { changedPromptRunner, fixture as makeFixture, checkedFixture, fixtureWindow, fixtureChecks, fakeLeadActions, until, write, sq, MUST, PASS, getJson, ROOT, NODE, writeFixtureScript } from "./helpers.ts";
 import { Ledger, locked, PHASES, type Task } from "../src/core/store.ts";
+import { binding } from "../src/core/inputs.ts";
 import { alive } from "../src/infra/exec.ts";
 import { control, inbox } from "./window-fixture.ts";
 import { gitText } from "../src/infra/git.ts";
@@ -24,9 +25,10 @@ const wakeToWindow=async(f:ReturnType<typeof fixture>,dir:string)=>(await f.pump
 const change=(t:Task,text="repaired\n")=>write(join(t.worktree,"src/app.txt"),text);
 const deliver=(f:ReturnType<typeof fixture>,t:Task,...opts:string[])=>f.call(["交付",...opts],t.worktree,{LOOP_TASK_DIR:t.dir,LOOP_ROLE:"development"});
 const wait=(f:ReturnType<typeof fixture>,t:Task)=>f.pump(t.dir,l=>!!stat(l).wait);
+const checkedWindow=checkedFixture({},f=>fakeLeadActions(f,`if(has('开发会话异常')) act('重开会话',{mode:'窗口'}); else later();`));
 
 // 各用例持有独立仓库、任务目录和窗口；串行的只保留每个场景内部的状态转换。
-describe("隔离账本流程",{concurrency:4},registerCases);
+describe("隔离账本流程",{concurrency:3},registerCases);
 function registerCases() {
 test("T12 · 自行 Git commit 崩窗不算交付，经组长重开及收货才复测",async t=>{
   const f=fixture(t);
@@ -40,7 +42,7 @@ test("T12 · 自行 Git commit 崩窗不算交付，经组长重开及收货才�
   assert(!l.last("提醒") && !l.last("分诊"));
 });
 const status=async(f:ReturnType<typeof fixture>,t:Task)=>(await f.call(["查询",t.executionId])).executions[0];
-const open=async(f:ReturnType<typeof fixture>)=>wakeToWindow(f,(await f.call(["启动",f.card])).taskDir);
+const open=fixtureWindow;
 const received=async(f:ReturnType<typeof fixture>,text="repaired\n")=>{const t=await f.prepare();change(t,text);return {t,...await deliver(f,t)};};
 
  test("A2 · 伪造完成、删改 status/checks 都不能让合入和部署放行",async t=>{
@@ -77,11 +79,13 @@ test("A4/T11/T13 · agent_end 不补步骤；error 交组长；Esc 停住且答�
   assert.equal(stat(l).window?.file,previous.file);assert.match(inbox(x).at(-1)!.content,/本人答复：继续/);
 });
 
+const blocker=PASS.replace("- 疑问示例","- 阻断：是否保留旧配置？"), words="保留旧配置即可，不改代码";
+const blockedFixture=checkedFixture({reviewer:`if grep -Fq ${sq(words)} "$2"; then printf %s ${sq(PASS)}; else printf %s ${sq(blocker)}; fi`},
+  f=>fakeLeadActions(f,`if(has('评审阻断')) report('需求疑问','阻断：是否保留旧配置？');
+    else if(has('停下没交付')) act('收货',{sha:wake.sha}); else later();`),"阻断评审");
 for (const manual of [true,false]) test(`R2-2 · 阻断疑问答复后${manual ? "原样交付" : "组长收货"}在同 SHA 重评`,async t=>{
-  const blocker=PASS.replace("- 疑问示例","- 阻断：是否保留旧配置？"), words="保留旧配置即可，不改代码", f=fixture(t,{reviewer:`if grep -Fq ${sq(words)} "$2"; then printf %s ${sq(PASS)}; else printf %s ${sq(blocker)}; fi`});
-  fakeLeadActions(f,`if(has('评审阻断')) report('需求疑问','阻断：是否保留旧配置？');
-    else if(has('停下没交付')) act('收货',{sha:wake.sha}); else later();`);
-  const x=await open(f);change(x);const first=await deliver(f,x);await control(x,{type:"settle"});
+  const f=await blockedFixture(t), x=await open(f), first=new Ledger(x.dir).delivery!;
+  await control(x,{type:"settle"});
   let l=await wait(f,x);assert.match(stat(l).wait?.text || "",/阻断/);assert.equal(stat(l).returned("评审").length,0);
   const retest=l.last("复测")!.n;
   await f.call(["答复",x.executionId,"--话",words]);await until(x.dir,()=>stat(new Ledger(x.dir)).busy,Boolean);
@@ -101,11 +105,14 @@ test("R2-3 · 接受未验证关闭旧待办并续完授权收尾，不吞之后
   const x=await open(f);change(x);const {commit}=await deliver(f,x);await control(x,{type:"settle"});
   const waiting=await wait(f,x);assert.equal(stat(waiting).wait?.wait,"轮数用完");assert(stat(waiting).todo.length);
   await until(x.dir,()=>stat(new Ledger(x.dir)).busy,Boolean);await control(x,{type:"settle"});
-  const before=inbox(x).length;assert((await f.call(["合入",x.executionId,"--接受未验证","--话","确认结束此版返修，接受未验证"])).unverified);
+  const before=inbox(x).length, merge=["合入",x.executionId,"--接受未验证","--话","确认结束此版返修，接受未验证"];
+  const merged=await f.call(merge);assert(merged.unverified);
   const l=await f.pump(x.dir,l=>state(l).done);assert.equal(inbox(x).length,before);
+  assert.deepEqual(await f.call(merge),merged,"重送只返回原合入回执");
+  assert.equal(new Ledger(x.dir).rows.filter(r=>r.type==="接受未验证").length,1);
   assert.equal(stat(l).side("部署")?.sha,commit);assert.equal(stat(l).side("推送")?.sha,commit);assert.equal(stat(l).returned("评审").length,1);
   const intent=l.last("接受未验证")!;l.rows.push({type:"答复",n:l.rows.at(-1)!.n+1,at:intent.at,todo:"后来的一项请求"});
-  assert.deepEqual(stat(l).todo.map(r=>r.todo),["后来的一项请求"]);
+  assert.deepEqual(stat(l).undelivered.map(r=>[r.todo,r.notice]),[["后来的一项请求",true]],"已合入后仍送达原话，不恢复开发");
 });
 
 test("A5/T10 · 三次组长放行后同一评审成功；一次结论，决定可查",async t=>{
@@ -145,7 +152,7 @@ test("N4 返修 1 · 同批下一卡开窗后，已完成卡仍可在原 Pi 窗�
   const batch=await f.call(["开工",f.card,bpath]), x=await wakeToWindow(f,batch.taskDir), bdir=join(f.root,batch.executions[1]);
   assert(!new Ledger(bdir).last("准备好"));
   const owner=stat(new Ledger(x.dir)).window!.owner!;
-  change(x);const {commit}=await deliver(f,x);await control(x,{type:"settle"});
+  change(x);const {commit}=await deliver(f,x);await control(x,{type:"settle"});await fixtureChecks(f,x);
   await f.pump(x.dir,l=>!!l.last("完成"));
   const next=await f.pump(bdir,l=>stat(l).busy);
   assert.equal(stat(new Ledger(x.dir)).windowLive,true,"下一卡开窗不能关闭前一张完成卡");
@@ -164,8 +171,7 @@ test("N4 返修 1 · 同批下一卡开窗后，已完成卡仍可在原 Pi 窗�
 });
 
 test("N4 返修 3 · 未成功合入时 Pi 崩窗，由组长重开补发一条失败说明",async t=>{
-  const f=fixture(t);f.env.TEST_WINDOW_UI="yes";
-  fakeLeadActions(f,`if(has('开发会话异常')) act('重开会话',{mode:'窗口'}); else later();`);
+  const f=await checkedWindow(t);f.env.TEST_WINDOW_UI="yes";
   // 新窗保存说明后、登记已送达前再杀一次 Pi，检查会话去重而不靠进程内游标。
   const interrupted=join(f.base,"notice-before-ack"), shim=write(join(f.base,"kill-before-notice-ack.mjs"),`
 import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
@@ -178,8 +184,7 @@ fs.appendFileSync=(path,data,...opts)=>{
 }; syncBuiltinESMExports();`);
   f.env.NODE_OPTIONS=[f.env.NODE_OPTIONS,`--import=${pathToFileURL(shim).href}`].filter(Boolean).join(" ");
   const x=await open(f), old=stat(new Ledger(x.dir)).window!;
-  change(x);await deliver(f,x);await control(x,{type:"settle"});
-  await f.pump(x.dir,l=>!!l.last("完成"));
+  await control(x,{type:"settle"});await f.pump(x.dir,l=>!!l.last("完成"));
   write(join(f.repo,"src/app.txt"),"未提交的 dev 修改\n"); // 用 Git 拒绝快进保留未合入的回执恢复路径。
   await control(x,{type:"input",text:"合入"});
   process.kill(old.owner!.pid,"SIGKILL");
@@ -211,7 +216,7 @@ test("N6 · 同窗合入后的原版本收尾", async t => {
   f.git("add", "."); f.git("commit", "-m", "temporary deployment doubles");
   f.env.TEST_WINDOW_UI = "yes";
   const x = await open(f), window = stat(new Ledger(x.dir)).window!;
-  change(x); const {commit} = await deliver(f, x); await control(x, {type: "settle"});
+  change(x); const {commit} = await deliver(f, x); await control(x, {type: "settle"}); await fixtureChecks(f,x);
   await f.pump(x.dir, l => !!l.last("完成"));
   await control(x, {type: "input", text: "合入"});
   const first = (await f.pump(x.dir, l => !!l.last("合入"))).last("合入")!;
@@ -334,7 +339,7 @@ test("N5 A5 · flow 自动合入和释放后同窗补部署，重复原话和 ti
   f.git("add", "."); f.git("commit", "-m", "deployment doubles");
   f.env.TEST_WINDOW_UI = "yes";
   const x = await open(f), owner = stat(new Ledger(x.dir)).window!.owner!;
-  change(x); const {commit} = await deliver(f, x); await control(x, {type: "settle"});
+  change(x); const {commit} = await deliver(f, x); await control(x, {type: "settle"}); await fixtureChecks(f,x);
   const done = await f.pump(x.dir, l => !!l.last("释放"));
   assert.equal(done.last("合入")?.result, "成功");
   assert.equal(done.last("释放")?.value.released, true);
@@ -356,9 +361,9 @@ test("N5 A5 · flow 自动合入和释放后同窗补部署，重复原话和 ti
 });
 
 for (const dirty of [false, true]) test(`N5 ${dirty ? "A8 · 关窗后保留脏工作区，查询列出文件" : "A7 · 关窗才释放干净工作区，保留分支与账本"}`, async t => {
-  const f = fixture(t); f.env.TEST_WINDOW_UI = "yes";
+  const f = await checkedWindow(t); f.env.TEST_WINDOW_UI = "yes";
   const x = await open(f), owner = stat(new Ledger(x.dir)).window!.owner!;
-  change(x); const {commit} = await deliver(f, x); await control(x, {type: "settle"});
+  const {commit}=new Ledger(x.dir).delivery!;await control(x, {type: "settle"});
   const done = await f.pump(x.dir, l => !!l.last("完成"));
   const completed = getJson(join(x.dir, "status.json"));
   assert.equal(completed.state, "completed");
@@ -393,7 +398,7 @@ test("N5 A4/A7 · 只登记 cmd 时不部署，关窗后也不释放未完成收
   const f = fixture(t, {config: {deploy: {cmd: "deploy.sh"}}});
   f.env.TEST_WINDOW_UI = "yes";
   const x = await open(f), owner = stat(new Ledger(x.dir)).window!.owner!;
-  change(x); await deliver(f, x); await control(x, {type: "settle"});
+  change(x); await deliver(f, x); await control(x, {type: "settle"}); await fixtureChecks(f,x);
   await f.pump(x.dir, l => !!l.last("完成"));
   await control(x, {type: "input", text: "部署"});
   const merged = await f.pump(x.dir, l => !!l.last("没部署"));
@@ -463,7 +468,17 @@ test("A9 · 四轮后由组长上报，保留本人加两轮及新交付评审",
   const f=fixture(t,{reviewer:`if [ "$1" = 1 ]; then printf %s ${sq(MUST)}; else printf %s ${sq(MUST.replace("   触发：", "   类别：①\n   触发："))}; fi`});
   fakeLeadActions(f,`if(has('轮数用完')) report('轮数用完'); else later();`);const x=await open(f);
   for(let i=1;i<=4;i++) {
-    change(x,`fix ${i}\n`);await deliver(f,x);await control(x,{type:"settle"});
+    change(x,`fix ${i}\n`);const {commit}=await deliver(f,x);await control(x,{type:"settle"});
+    if (i===1 || i===4) await fixtureChecks(f,x);
+    else locked(x.dir,l=>{
+      // 中间两轮只提供已返修的历史组合；结论来源使用首轮真实输出，发回仍由程序实际判断。
+      const b=binding(l,commit);
+      for (const type of ["复测","评审"] as const) {
+        const first=l.rows.find(r=>r.type===type && r.check)!;
+        l.add({type,step:type,sha:commit,key:b.key,result:first.result,value:first.value,
+          check:{...first.check!,...b.hashes,commit,tree:b.tree}});
+      }
+    });
     await f.pump(x.dir,l=>stat(l).returned("评审").length===i && (i===4 || stat(l).busy));
   }
   await wait(f,x);

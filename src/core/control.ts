@@ -4,7 +4,7 @@ import type { Entry, Ledger } from "./store.ts";
 
 // 只给当前能处置的事件发条件；账本行号不是投影 seq，不随心跳变化。
 export function stopControl(l: Ledger, s: CardState, recovering = Boolean(pendingDeploy(l))) {
-  if (s.side("释放")?.value?.released || recovering) return;
+  if (recovering || s.released && (s.stop || !s.wait?.retryOf)) return;
   let anchor: Entry | undefined, action: "答复" | "续跑" = "答复";
   if (s.stop) {
     if (s.stop !== l.last("停") || s.stop.result !== "已停止") return;

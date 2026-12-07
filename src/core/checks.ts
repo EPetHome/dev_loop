@@ -80,16 +80,17 @@ export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promi
     prior=root && l.rows.findLast(r=>r.type==="评审" && r.check?.result==="必修" && rootReview(l.rows,r)===root),
     same=prior?.sha && prior.check?.promptHash===hashes.promptHash && prior.check.acceptanceHash===hashes.acceptanceHash && baseOf(l,prior.sha)===base;
   const diff=(...args:string[])=>git(cwd,["diff","--no-ext-diff","--no-textconv","--no-renames",...args,same ? prior.sha! : base,sha,"--"]);
-  const deleted=diff("--numstat","--diff-filter=D","-z").split("\0").filter(Boolean).map(x=>{
+  const names=diff("--name-status","-z").split("\0"); names.pop();
+  const changed:string[]=[], added:string[]=[];
+  let hasDeletion=false;
+  for (let i=0;i<names.length;i+=2) {changed.push(names[i+1]); if (names[i]==="A") added.push(names[i+1]); if (names[i]==="D") hasDeletion=true;}
+  const deleted=hasDeletion ? diff("--numstat","--diff-filter=D","-z").split("\0").filter(Boolean).map(x=>{
     const [,lines,...p]=x.split("\t");
     return `${p.join("\t")}（${lines==="-" ? "二进制，行数不适用" : `原 ${lines} 行`}）`;
-  });
+  }) : [];
   const priorItems = prior?.value?.items as string[] | undefined, priorNumbers = prior?.value?.itemNumbers as number[] | undefined;
   const priorMust = priorNumbers?.length && priorItems?.length===priorNumbers.length ?
     priorItems.map((item,i)=>`第 ${priorNumbers[i]} 条：${item}`).join("\n") : previous?.todo || "无";
-  const names=diff("--name-status","-z").split("\0"); names.pop();
-  const changed:string[]=[], added:string[]=[];
-  for (let i=0;i<names.length;i+=2) {changed.push(names[i+1]); if (names[i]==="A") added.push(names[i+1]);}
   const display=(paths:string[])=>paths.map(p=>/[\r\n\t]/.test(p) ? JSON.stringify(p) : p).join("\n");
   const knowledge = reviewKnowledgeMaterial(l.task,base,changed);
   const input=[...knowledge.migration,"## 提示词原文",b.prompt,"## 验收标准",b.acceptance || "无",...knowledge.material,...extensionMaterial(t),

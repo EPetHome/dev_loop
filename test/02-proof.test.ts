@@ -13,11 +13,13 @@ const sceneFiles = ["test/proof-scenario.cjs","test/proof-fixture-helper.cjs",`$
 const unitFiles = ["test/proof-unit.cjs","test/proof-cases.cjs",...sceneFiles.slice(1)];
 const scene = {...common,scenario:"S3",checkpoint:"原单重投",test:"node test/proof-scenario.cjs",testFiles:sceneFiles};
 const unit = {...common,testName:"原单重投",test:"node test/proof-unit.cjs",testFiles:unitFiles};
-const build = `const fs=require('node:fs'), lock=JSON.parse(fs.readFileSync('src/lock.json','utf8'));
-if (!lock.dep) { console.error('离线依赖不可得：queue@old'); process.exit(2); }
-fs.mkdirSync('node_modules/queue',{recursive:true}); fs.mkdirSync('dist',{recursive:true});
-fs.writeFileSync('node_modules/queue/index.js', 'module.exports='+JSON.stringify(lock));
-fs.copyFileSync('src/inbox.cjs','dist/inbox.cjs'); console.log('built with '+lock.dep);`;
+// 历史版和修复版仍各自安装自己的依赖、构建产物；复制这两个文件只需现有的 setup shell。
+const build = `set -eu
+[ -s src/lock.json ] || { echo '离线依赖不可得：queue@old' >&2; exit 2; }
+mkdir -p node_modules/queue dist
+cp src/lock.json node_modules/queue/index.json
+cp src/inbox.cjs dist/inbox.cjs`;
+const setup = "sh src/build.sh";
 const inbox = (kind: "bug" | "fixed", extraStarts = 0) => `exports.inbox = notify => {
 const seen=new Set(), allowed=new Set();
 return (order,valid) => {
@@ -48,9 +50,9 @@ test('未选中的其他用例',()=>{ assert.fail('不应执行'); });`;
 function project(t: TestContext, {old = "bug", dep = "old", earlierFailure = false, buildError = false, caseSource = caseProgram}: {
   old?: "bug" | "fixed"; dep?: string | null; earlierFailure?: boolean; buildError?: boolean; caseSource?: string;
 } = {}) {
-  const f = fixture(t,{test:"true",config:{proofTestDirs:["test"],setup:"node src/build.cjs"}});
-  write(join(f.repo,"src/inbox.cjs"),inbox(old)); write(join(f.repo,"src/build.cjs"),build);
-  write(join(f.repo,"src/lock.json"),JSON.stringify({dep,earlierFailure}));
+  const f = fixture(t,{test:"true",config:{proofTestDirs:["test"],setup}});
+  write(join(f.repo,"src/inbox.cjs"),inbox(old)); write(join(f.repo,"src/build.sh"),build);
+  if (dep) write(join(f.repo,"src/lock.json"),JSON.stringify({dep,earlierFailure}));
   write(join(f.repo,"src/compile.cjs"),buildError ? "const = syntax failure\n" : "// valid\n");
   write(join(f.repo,".gitignore"),readText(join(f.repo,".gitignore"))+"node_modules/\n");
   f.git("add","src",".gitignore"); f.git("commit","-m","historical product");
@@ -66,8 +68,9 @@ function project(t: TestContext, {old = "bug", dep = "old", earlierFailure = fal
     mkdirSync(join(w,testDir),{recursive:true}); writeFileSync(join(w,testDir,"order.bin"),seed);
     return deliver(task.dir).commit;
   };
-  const receipt = async (task: ReturnType<typeof taskOf>, extraEnv?: NodeJS.ProcessEnv) =>
-    getOutput(await f.cli(["证明",task.executionId,"--json"],f.repo,extraEnv));
+  // 顺序证明复用本夹具的真实 CLI 宿主；并发调用及故障预加载仍由 f.call 另起进程。
+  const receipt = (task: ReturnType<typeof taskOf>, extraEnv?: NodeJS.ProcessEnv) =>
+    f.call(["证明",task.executionId],f.repo,extraEnv);
   const run = async (task: ReturnType<typeof taskOf>, extraEnv?: NodeJS.ProcessEnv) => (await receipt(task,extraEnv)).proofs;
   return {...f,oldCommit,batch,start,submit,receipt,run};
 }
@@ -216,7 +219,7 @@ test("历史构建目录指向用户目录时，不运行 setup；不执行外�
 
 test("必修 4：两端 setup 写本地 Git 配置，不触碰原仓库配置", async t => {
   const f = project(t), cfg = join(f.repo,".autoreview.json");
-  write(cfg,JSON.stringify({...getJson(cfg),setup:`node src/build.cjs &&
+  write(cfg,JSON.stringify({...getJson(cfg),setup:`${setup} &&
 if ! git symbolic-ref -q HEAD >/dev/null; then
   git config --local core.hooksPath .proof-fixture-hooks &&
   git config --local --get core.hooksPath && git rev-parse --absolute-git-dir

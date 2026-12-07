@@ -4,10 +4,11 @@ import { appendFileSync, existsSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import { fixture, fakeLeadActions, getJson, until, write, writeFixtureScript } from "./helpers.ts";
+import { fixture, fakeLeadActions, getJson, until, write, writeFixtureScript, ROOT } from "./helpers.ts";
 import { Ledger, locked, type Task } from "../src/core/store.ts";
 import { state } from "../src/core/state.ts";
 import { jsonLines } from "../src/infra/files.ts";
+import { receiptWindow } from "./window-fixture.ts";
 
 type Fixture = ReturnType<typeof fixture>;
 const project = (t: TestContext, options: Parameters<typeof fixture>[1] = {}) => fixture(t,{...options,publicBin:true});
@@ -16,7 +17,18 @@ const sha256 = (file: string) => createHash("sha256").update(readFileSync(file))
 const binding = (f: Fixture) => ({protocol:"loop-start-guard/1",repo:f.repo,card:f.card,cardHash:sha256(f.card),
   configHash:existsSync(configFile(f)) ? sha256(configFile(f)) : null,maxStep:"测试"});
 const start = (f: Fixture, guard=binding(f), id="01") => ["启动",f.card,"--派单编号",`pa-dispatch-${id}`,"--指令编号",`pa-start-${id}`,"--if-start",JSON.stringify(guard)];
-const query = async (f: Fixture, id: string) => (await f.call(["查询",id,"--brief"])).executions[0];
+const readers=new WeakMap<Fixture,Fixture["call"]>();
+const query = async (f: Fixture, id: string) => {
+  const args=["查询",id,"--brief"];
+  let read=readers.get(f);
+  if (!read) {
+    // 每个项目先核对真实 bin 回执；后续只读比较仍走同一 CLI 分派，不重复冷启。
+    const result=await f.call(args);
+    readers.set(f,f.serve(join(ROOT,"src/cli/main.ts")));
+    return result.executions[0];
+  }
+  return (await read(args)).executions[0];
+};
 const tick = (f:Fixture,id:string)=>assert.deepEqual(f.pulse(join(f.root,id)).errors,[]);
 const token = (s: any) => {
   assert.equal(s.loop.control?.protocol,"loop-stop-guard/1");
@@ -141,9 +153,9 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
 
   test("A2 · 忙窗答复只归原疑问，闲窗不报等本人，同题新问换条件",async t=>{
     const f=project(t), receipt=await f.call(["启动",f.card]), {executionId:id,taskDir:dir}=receipt;
-    await f.call(["准备",id]); await f.call(["开窗口",id]);
-    const task=getTask(dir), live=()=>state(new Ledger(dir));
-    await until(dir,()=>live().busy,Boolean);
+    await f.call(["准备",id]);
+    const task=getTask(dir), live=()=>state(new Ledger(dir)), view=receiptWindow(task);
+    view.flush();assert(live().busy);
     const question="保留旧入口吗？\n请决定。", first=token((await ask(f,task,question)).status);
     assert.equal(token(await query(f,id)),first);
     await f.pump(dir,l=>!!l.last("组长"),{pulse:()=>tick(f,id)});
@@ -152,11 +164,11 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
     assert.equal(heartbeat.state,"working"); assert(heartbeat.updatedAt>before.updatedAt);
     assert.equal(heartbeat.seq,before.seq); assert.equal(token(heartbeat),first);
 
-    await settleWindow(dir); await tick(f,id);
+    view.settle();await tick(f,id);
     const asleep=await query(f,id);
     assert.equal(asleep.state,"working"); assert.equal(asleep.ledger.waiting,null);
     assert.equal(asleep.loop.control,undefined);assert.equal(new Ledger(dir).last("等本人"),undefined);
-    await settleWindow(dir,"turn");assert.equal(token(await query(f,id)),first);
+    view.turn();assert.equal(token(await query(f,id)),first);
     await refused(f,action("续跑",id,first),"action_not_allowed");
     assert.deepEqual(controls(dir),[]);
 
@@ -177,9 +189,9 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
     assert.equal(token(await query(f,id)),second);
     await refused(f,answer,"scene_changed");
     const otherCard=write(join(f.repo,"other.json"),JSON.stringify({...f.raw,name:"other"}));
-    const other=await f.call(["启动",otherCard]); await f.call(["准备",other.executionId]);await f.call(["开窗口",other.executionId]);
-    await until(other.taskDir,()=>state(new Ledger(other.taskDir),false).busy,Boolean);
-    const otherToken=token((await ask(f,getTask(other.taskDir),question)).status);
+    const other=await f.call(["启动",otherCard]);await f.call(["准备",other.executionId]);
+    const otherTask=getTask(other.taskDir);receiptWindow(otherTask).flush();assert(state(new Ledger(other.taskDir),false).busy);
+    const otherToken=token((await ask(f,otherTask,question)).status);
     assert.notEqual(otherToken,second);
     await refused(f,action("答复",other.executionId,second,"--话",words),"scene_changed");
     await refused(f,action("续跑",id,second),"action_not_allowed");
@@ -224,6 +236,8 @@ describe("PA 公开受理接口",{concurrency:2},()=>{
     assert.equal(ordinary.unit,"失败"); assert.equal(ordinary.ref,new Ledger(task.dir).last("复测")?.ref);
     assert(ordinary.evidence.every(existsSync)); assert(ordinary.evidence.length>0);
     assert.equal(product.ledger.waiting.reason,"轮数用完"); assert.equal(product.ledger.recovery.pendingDeploy,null);
+    // 锁内拒收仍要逐字节核对；先等这次上报自己的组长退出行写完。
+    await until(task.dir,()=>new Ledger(task.dir),l=>l.last("组长")?.ref===l.last("等本人")!.ref);
     const ledger=readFileSync(join(task.dir,"ledger.jsonl"),"utf8");
     await refused(f,action("续跑",id,first),"scene_changed");
     await refused(f,action("答复",id,second,"--话","旧答复"),"action_not_allowed");

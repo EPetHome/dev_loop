@@ -93,7 +93,7 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
     if (guarded) refuse("invalid_input","话不能为空");
     throw new InputError("话不能为空");
   }
-  const [{publish},{online,pendingStarts,state},{stopControl},{signalProcess}]=await Promise.all([
+  const [{publish},{online,pendingDeploy,pendingStarts,state},{stopControl},{signalProcess}]=await Promise.all([
     import("../core/view.ts"),import("../core/state.ts"),import("../core/control.ts"),import("../infra/exec.ts")
   ]);
   const abandon=command==="放弃", result=locked(dir,l=>{
@@ -112,18 +112,20 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
       signalProcess(s.leadQueued?.owner);
       signalProcess(s.window?.owner); return publish(l);
     }
-    if (s.stop?.result==="已放弃" || s.side("释放")?.value?.released) throw new InputError("工作区已释放或放弃");
+    const repair=command==="续跑" && !guarded && target===executionId && s.wait?.wait==="环境修不好" && s.wait.step==="部署" && !s.wait.by && pendingDeploy(l);
+    if (s.stop?.result==="已放弃" || s.released && !(guarded && s.wait?.retryOf || repair)) throw new InputError("工作区已释放或放弃");
     if (command==="提问") {l.add({type:"疑问",text:words || target});return {executionId,status:publish(l,undefined,state(l,true,s))};}
     if (command==="答复" && !s.question && !s.wait && !s.suspended && !s.rows.some(r=>r.type==="答复" && r.n>s.last))
       throw new InputError("答复只在有疑问、等本人或本人中止时接收");
     const add=command==="加轮" ? Number(files[1]) : s.wait?.wait==="轮数用完" ? 1 : 0;
     if (command==="加轮" && (!Number.isSafeInteger(add) || add<1 || s.wait?.wait!=="轮数用完")) throw new InputError("仅在轮数用完时指定正整数加轮");
     const resumeWindow=s.wait?.wait==="环境修不好" && s.wait.step==="开窗口" && s.settled?.ending==="error";
-    const talk=resumeWindow || s.wait?.wait!=="环境修不好" && !!words || s.wait?.wait==="开发推不动" || s.wait?.wait==="需求疑问" || s.suspended;
+    const talk=!!words || resumeWindow || s.wait?.wait==="开发推不动" || s.wait?.wait==="需求疑问" || s.suspended;
     const intent={...(talk && {todo:words ? "本人答复："+words : "继续按当前待办；有疑问先提问。"}),...(resumeWindow && {step:"开窗口" as const})};
-    const round=add ? {type:"加轮",level:s.wait?.level,count:add,text:words || `${command} ${add}`} : undefined;
-    const reply=words ? {type:"答复",text:words,...intent} : undefined;
-    const resume={type:"续跑",text:words || "续跑",...(!words && intent)};
+    const resumeWait=s.wait?.type==="等本人" && s.wait.by ? s.wait.n : undefined;
+    const round=add ? {type:"加轮",level:s.wait?.level,count:add,text:words || `${command} ${add}`,...(!words && {resumeWait})} : undefined;
+    const reply=words ? {type:"答复",text:words,...intent,resumeWait} : undefined;
+    const resume={type:"续跑",text:words || "续跑",...(!words && {...intent,resumeWait})};
     if (guarded) {
       // 原话、轮数、解除停止及消费条件共用一个 LF 提交帧；保留答复类型供窗口和评审读取。
       l.add({...(reply ?? round ?? resume),level:round?.level,count:round?.count,

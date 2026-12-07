@@ -26,7 +26,7 @@ const minute=60000, rowAt=(l:Ledger,n:number|undefined)=>l.rows.find(r=>r.n===n)
 export const leadDecision=(r:Entry)=>!!r.action && (r.by==="组长" || r.type==="组长动作" || r.type==="组长发话");
 const actionWake=(r:Entry)=>r.wake ?? r.ref; // 取消行的 ref 指向被作废的步骤，仍须结束该步骤。
 const scene=(l:Ledger)=>l.delivery?.commit || l.task.baseCommit;
-const stale=(l:Ledger,r:Entry)=>r.sha && l.delivery && boundEvents.has(r.event!) && r.sha!==l.delivery.commit;
+const stale=(l:Ledger,r:Entry)=>r.sha && l.delivery && (r.retryOf || boundEvents.has(r.event!)) && r.sha!==l.delivery.commit;
 
 export function origins(l:Ledger,trigger:Entry|number):Entry[] {
   const seen=new Set<number>(), events:Entry[]=[], todo=[typeof trigger==="number" ? rowAt(l,trigger) : trigger];
@@ -62,10 +62,15 @@ function budgetFor(rows:Entry[],cfg:LeadConfig) {
 export const budget=(l:Ledger)=>l.task.config.lead && budgetFor(l.rows,l.task.config.lead);
 const batchBlocked=(l:Ledger,s:CardState)=>!batchPresent(l) || (!s.ready || !s.windowLive && s.todo.length>0) && !batchReady(l);
 const paused=(s:CardState)=>s.stop || s.suspended || s.wait;
+// 收尾触发（包括稍后和答复）只能指回当前授权下原来失败的那次尝试。
+const finishCause=(l:Ledger,s:CardState,triggers:(number|Entry)[])=>{
+  const failed=s.finishFailure;
+  return failed && (!s.released || failed.intent) && triggers.some(r=>origins(l,r).some(e=>e.retryOf===failed.n)) ? failed.n : undefined;
+};
 export function leadDue(l:Ledger,now=Date.now(),s=state(l)) {
   const b=budget(l);
   if (!b || paused(s) || s.leadRunning || s.leadQueued || batchBlocked(l,s) || b.exhausted || b.idle || now<b.retryAt || now>b.giveUpAt) return [];
-  return openTriggers(l,now).map(r=>r.n);
+  return openTriggers(l,now).filter(r=>!s.released || finishCause(l,s,[r])).map(r=>r.n);
 }
 export function stalled(l:Ledger,now=Date.now(),s=state(l)) {
   if (!s.t.config.lead || paused(s) || s.done || s.side("释放")?.value?.released || s.running || s.queued || s.leadRunning || s.leadQueued || s.busy ||
@@ -82,7 +87,12 @@ export function leadWatchdog(l:Ledger,now:number,s:CardState,stall?:ReturnType<t
   const environment=now>b.giveUpAt;
   const text=environment ? "组长连续调用失败，已超过重试时限" : b.exhausted || b.durationMs+elapsed>=b.minutesLimit*minute ? "组长预算已用完"
     : b.idle ? "组长连续两次空转或超时" : stall==="无进展" ? "组长已处理停滞，账本仍无进展" : undefined;
-  if (text) return l.add({type:"等本人",wait:environment ? "环境修不好" : "开发推不动",text,by:"看门狗"},now);
+  if (text) {
+    const retryOf=finishCause(l,s,pendingTriggers(l));
+    if (s.released && !retryOf) return;
+    const attempt=retryOf ? s.finishFailure : undefined;
+    return l.add({type:"等本人",wait:environment ? "环境修不好" : "开发推不动",text,by:"看门狗",retryOf,sha:attempt?.sha,step:attempt?.step},now);
+  }
 }
 
 const isRound=(v:unknown):v is RoundLevel=>roundLevels.includes(v as RoundLevel);
@@ -206,6 +216,7 @@ const rerunError=(s:CardState,step:string)=>{
 };
 const finishError=(l:Ledger,s:CardState,step:string)=>{
   if (!s.t.after.includes(step) && !s.intents.some(r=>r.step===step || step==="合入" && finishes.includes(r.step as typeof finishes[number]))) return "卡上没有授权："+step;
+  if (s.released && (!s.finishFailure?.intent || s.finishFailure.type!==step)) return "释放后仅接办原来未完成的窗口收尾";
   if (s.wait || s.question) return "有未关闭的上报或开发提问，暂不收尾";
   if (step==="部署" && failedDeployment(s) && used(s,"部署")>=s.allowance("部署")) return "部署轮数用完";
   try {requireGate(l,s.sha);} catch (e) {return errorText(e);}
@@ -230,6 +241,8 @@ export function leadAction(dir:string,wake:number,action:string,params:unknown,n
       if (prior) return {accepted:true,row:prior.n,message:`已执行过 #${prior.n}`};
       if (Object.hasOwn(p,"sha") && p.sha!==scene(l)) return reject("现场已变化");
       if (!p.for.every((n:number)=>start.events?.includes(n))) return reject("for 须指向本次叫醒的触发");
+      const retryOf=(s.released || name==="上报") ? finishCause(l,s,p.for) : undefined;
+      if (s.released && !retryOf) return reject("现场已变化");
       let data:Omit<Entry,"at"|"n">={type:"组长动作"};
       let cancel:Entry|undefined;
       switch (name) {
@@ -267,9 +280,14 @@ export function leadAction(dir:string,wake:number,action:string,params:unknown,n
           const {options,recommend,impact}=p;
           const detail=[`要定：${p.question}`,`选项：${options.map((v:string,i:number)=>`${i+1}. ${v}`).join(" ")}`,`推荐：${recommend}`,
             `依据：${p.rows.map((n:number)=>"#"+n).join(" ")}`,`影响：${impact}`,...(levels.length>1 ? ["其余用完的步骤："+levels.slice(1).join("、")] : [])].join("\n");
-          data={type:"等本人",wait:p.wait,level:levels[0],text:detail,value:{options,recommend,impact},rows:p.rows}; break;
+          const attempt=retryOf ? s.finishFailure : undefined;
+          data={type:"等本人",wait:p.wait,level:levels[0],text:detail,value:{options,recommend,impact},rows:p.rows,retryOf,sha:attempt?.sha,step:attempt?.step}; break;
         }
-        case "收尾": {const error=finishError(l,s,p.step); if (error) return reject(error); break;}
+        case "收尾": {
+          const error=finishError(l,s,p.step); if (error) return reject(error);
+          if (s.finishFailure && s.finishFailure.type===p.step) data.retryOf=s.finishFailure.n;
+          break;
+        }
       }
       if (cancel) cancelCheck(l,cancel);
       const row=l.add({ref:wake,sha:p.sha,reason:p.reason,events:p.for,for:p.for,by:"组长",action:name,params:p,...data},now);
@@ -322,11 +340,13 @@ export function startLead(l:Ledger,schedule:Entry) {
   return l.add({type:"开始",step:"组长",source:schedule.n,events:schedule.events,sha:scene(l),owner:identity(),session,promptHash:digest(readText(promptPath))});
 }
 
-function wakeSummary(l:Ledger,j:Entry,s:CardState) {
+export function wakeSummary(l:Ledger,j:Entry,s:CardState) {
   const b=budget(l)!, cfg=s.t.config.lead!, triggers=(j.events || []).flatMap(n=>rowAt(l,n) || []), blocker=blockerOf(s);
   const desc=(r:Entry)=>{
     const cause=rowAt(l,r.ref), c=cause?.check, log=c?.evidence?.join("、") || cause?.value?.log || cause?.file;
-    return `#${r.n} ${r.event}${r.level ? "（"+r.level+"）" : ""}${cause ? `（原因 #${cause.n}）` : ""}：${(cause?.text || cause?.blocker || c?.detail || r.text || "").slice(0,1500)}${log ? "；日志："+log : ""}`;
+    const attempt=rowAt(l,r.retryOf);
+    const finish=attempt ? `；原收尾：${attempt.type} #${attempt.n} ${attempt.sha}${attempt.intent ? `（窗口意图 #${attempt.intent}）` : ""}` : "";
+    return `#${r.n} ${r.event}${r.level ? "（"+r.level+"）" : ""}${cause ? `（原因 #${cause.n}）` : ""}：${(cause?.text || cause?.blocker || c?.detail || r.text || "").slice(0,1500)}${finish}${log ? "；日志："+log : ""}`;
   };
   const levels=[...new Set(triggers.flatMap(r=>origins(l,r)).filter(r=>r.event==="轮数用完" && isRound(r.level)).map(r=>r.level!))];
   const frozen=s.t.inputHashes, hashes=s.b?.hashes || frozen, prior=conclusions(s.rows).findLast(r=>r.value?.session===j.session && r.value?.inputHashes)?.value.inputHashes;

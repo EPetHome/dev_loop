@@ -35,8 +35,11 @@ export function decide(l:Ledger,prepared?:CardState) {
     ? tool(2,"放弃") : undefined;
   if (s.suspended) return say(2,"本人中止，等本人说话");
   for (const r of rows) {
-    const name=r.type==="疑问" ? "开发提问" : r.type==="答复" || windowReply(r) ? "答复" : undefined;
-    if (name && !already(name,r.n)) return event(1,name,r);
+    const name=r.type==="疑问" ? "开发提问" : r.type==="答复" || r.resumeWait || windowReply(r) ? "答复" : undefined;
+    if (name && !already(name,r.n)) {
+      const report=r.resumeWait===undefined ? undefined : rows.find(e=>e.n===r.resumeWait);
+      return event(1,name,r,report?.retryOf ? {retryOf:report.retryOf,step:report.step,sha:report.sha} : {});
+    }
   }
   if (s.running || s.queued) return say(2,"已有工具在跑");
 
@@ -51,15 +54,16 @@ export function decide(l:Ledger,prepared?:CardState) {
     return failure.result==="作废" && failure.by==="组长" ? say(rule,"等组长：已取消") : event(rule,"工具失败",failure,{step});
   };
   const roundEnd=(step:"复测"|"评审"|"部署",cause:Entry)=>event(8,"轮数用完",cause,{
-    level:step,step,text:`${step}已用 ${used(s,step)}/${s.allowance(step)} 轮。`
+    level:step,step,text:`${step}已用 ${used(s,step)}/${s.allowance(step)} 轮。`,...(step==="部署" && {retryOf:cause.n})
   });
   const finishRetry=(step:Step,extra:Partial<Job>={})=>{
     if (step==="释放") return attempt(8,step);
-    const failed=lastEnd(step);
-    if (!failed || !failed.kind && failed.result!=="失败") return tool(8,step,extra);
-    if (action("收尾",failed.n,step)) return tool(8,step,{...extra,retry:true,intent:failed.intent ?? extra.intent});
+    const failed=s.failedFinish(step,extra.intent);
+    if (!failed) return tool(8,step,extra);
+    if (rows.some(r=>r.n>failed.n && r.retryOf===failed.n && r.sha===sha && r.action==="收尾" && r.params?.step===step && leadDecision(r)))
+      return tool(8,step,{...extra,retry:true});
     if (step==="部署" && exhausted(s,"部署")) return roundEnd(step,failed);
-    return event(8,failed.kind==="冲突" ? "合入冲突" : "工具失败",failed,{step});
+    return event(8,failed.kind==="冲突" ? "合入冲突" : "工具失败",failed,{step,retryOf:failed.n});
   };
   const windowEnd=lastEnd("开窗口"), reopen=action("重开会话",Math.max(windowEnd?.n || 0,s.window?.n || 0));
   const released=s.side("释放")?.value?.released;
@@ -71,9 +75,9 @@ export function decide(l:Ledger,prepared?:CardState) {
   }
   const canFinish=!effect && !wait && !s.question;
   if (canFinish && finishFrom && (merged || !finishFrom.key || finishFrom.key===key) && ready && !s.todo.length) {
-    for (const intent of s.intents) {
-      const goal=intent.step!, step=merged ? goal : "合入";
-      if (s.side(goal) || t.after.includes(step) || s.results.some(r=>r.intent===intent.n && r.type==="没部署")) continue;
+    const intent=s.finishIntent;
+    if (intent) {
+      const step=merged ? intent.step! : "合入";
       const cfg=t.config.deploy;
       if (step==="部署" && (!cfg?.cmd || !cfg.check || !cfg.rollback)) return say(8,"没部署：这个项目没有登记部署脚本",{type:"没部署",sha,key,intent:intent.n});
       return finishRetry(step,{intent:intent.n,key:merged ? key : intent.key || ""});
@@ -93,7 +97,7 @@ export function decide(l:Ledger,prepared?:CardState) {
     const step=t.after.length && ([...t.after,"释放"] as Step[]).find(k=>!s.side(k));
     if (step) return finishRetry(step);
   };
-  if (merged) return !s.busy ? finish() : say(2,"窗口忙");
+  if (merged || s.released) return !s.busy ? finish() : say(2,"窗口忙");
   const {test,review,accepted,verified}=proofs || {};
   const testEnd=lastEnd("复测",key), reviewEnd=lastEnd("评审",key);
   const byRef=(ref?:number)=>rows.find(r=>r.n===ref);

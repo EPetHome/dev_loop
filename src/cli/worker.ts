@@ -94,7 +94,7 @@ export async function worker(dir:string,job:Partial<Job> & {step:Step},request?:
           if (!s.delivery) throw new InputError("没有交付记录");
           b=(sha===s.sha && mergedBinding(l,sha)) || (input=(sha===s.sha ? s.b : undefined) ?? binding(l,sha));
           if (j.key && j.key!==b.key) throw new InputError("检查输入已变化，重新调度");
-          if (step==="合入" && accept!==undefined) acceptUnverified(l,s,accept);
+          if (step==="合入" && accept!==undefined && !s.merged) acceptUnverified(l,s,accept);
           if (finishes.includes(step) && step!=="退回") requireGate(l,sha,input);
         }
       } catch(e) {
