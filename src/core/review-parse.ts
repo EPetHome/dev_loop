@@ -1,5 +1,6 @@
 import { proseLines } from "../infra/markdown.ts";
 import { ruleIdPattern } from "./knowledge-format.ts";
+import { parseHints, splitHintSection } from "./hints.ts";
 
 const sections=(output:string)=>Object.fromEntries(
   [...output.matchAll(/^##[ \t]+([^\r\n]+)\r?$([\s\S]*?)(?=^##[ \t]|$(?![\s\S]))/gm)].map(m=>[m[1].trim(),m[2].trim()]));
@@ -25,7 +26,7 @@ export function parseRuleReceipt(output: string, knownIds?: ReadonlySet<string>)
   const gap = /^-\s+规则缺口\s*[:：]\s*(.+?)\s*$/.exec(lines[1] || "")?.[1];
   const malformed = ():RuleReceipt => ({raw,citations:[],anomalies:["回执格式异常"]});
   if (!/^##[ \t]+规则回执[ \t]*\r?\n/.test(raw) || lines.length !== 2 || !hit?.trim() || !gap?.trim()) return malformed();
-  const numbers = new Set([...(sections(body).必修 || "").matchAll(numbered)].map(m=>Number.parseInt(m[0].trim(),10)));
+  const numbers = new Set([...(sections(splitHintSection(body).body).必修 || "").matchAll(numbered)].map(m=>Number.parseInt(m[0].trim(),10)));
   const seen = new Set<string>();
   if (hit !== "无") for (const part of hit.split(/[；;]/)) {
     const match = /^必修第\s*(\d+)\s*条\s*←\s*(?:\[\[([^\[\]]+)\]\]|无)$/.exec(part.trim());
@@ -50,16 +51,17 @@ function priorFixStatus(output: string) {
 export const acceptedObjections = (output:string) => priorFixStatus(output).accepted;
 
 function readReview(output:string) {
-  const parts=sections(splitReceipt(output).body), titles=Object.keys(parts).filter(k=>/^结论\s*[:：]/.test(k)), body=parts.必修;
+  const {body:report,hintBody}=splitHintSection(splitReceipt(output).body);
+  const parts=sections(report), titles=Object.keys(parts).filter(k=>/^结论\s*[:：]/.test(k)), body=parts.必修;
   if (titles.length!==1 || body===undefined) return;
   const verdict=titles[0].split(/[:：]/)[1].trim(), starts=[...body.matchAll(numbered)];
   const items=starts.map((m,i)=>body.slice(m.index,starts[i+1]?.index).trimEnd());
   if (!(verdict==="通过" && body==="无" || verdict==="需返修" && items.length)) return;
   const questions=parts.需求疑问 || "", blocker=questions.split(/\r?\n/).filter(line=>/^\s*(?:[-*]|\d+[.、])?\s*(?:\*\*)?阻断\s*[:：]/.test(line)).join("\n");
-  return {items,blocker,questions,minor:parts.小问题 || ""};
+  return {items,blocker,questions,minor:parts.小问题 || "",hintBody};
 }
 
-function classify({items,...review}:NonNullable<ReturnType<typeof readReview>>,round:number,reformatted?:string) {
+function classify({items,hintBody,...review}:NonNullable<ReturnType<typeof readReview>>,round:number,reformatted?:string,trialCards?:ReadonlyMap<string,string>) {
   const repaired=reformatted && readReview(reformatted)?.items;
   const text=(raw:string)=>raw.replace(numbered,"").replace(categoryLine,"").replace(/\s/g,"");
   // 重排只可补缺失的类别，不能改原条目、覆盖已有类别或删除必修。
@@ -70,21 +72,22 @@ function classify({items,...review}:NonNullable<ReturnType<typeof readReview>>,r
     if (round>1 && !/^[①②③]$/.test(label ?? "")) minor.push(item);
     else { mustFix.push(flatten(item.replace(numbered,""))); itemNumbers.push(Number.parseInt(item.trimStart(),10)); }
   }
-  return {...review,mustFix,itemNumbers,minor:minor.filter(Boolean).join("\n\n")};
+  const reminders=parseHints(hintBody,round,trialCards);
+  return {...review,mustFix,itemNumbers,hints:reminders.hints,minor:[...minor,reminders.minor].filter(Boolean).join("\n\n")};
 }
 
 const ruleObservations = (output:string,knownIds?:ReadonlySet<string>) => {
   const {unfixed,accepted}=priorFixStatus(output);
   return {ruleReceipt:parseRuleReceipt(output,knownIds),acceptedObjections:[...accepted],unfixed:[...unfixed]};
 };
-export function originalReview(output:string,round=1,reformatted?:string,knownIds?:ReadonlySet<string>) {
+export function originalReview(output:string,round=1,reformatted?:string,knownIds?:ReadonlySet<string>,trialCards?:ReadonlyMap<string,string>) {
   const parsed=readReview(output);
-  return parsed && {...classify(parsed,round,reformatted),...ruleObservations(output,knownIds)};
+  return parsed && {...classify(parsed,round,reformatted,trialCards),...ruleObservations(output,knownIds)};
 }
-export function parseReview(output:string,round=1,knownIds?:ReadonlySet<string>): {ok:true; review:NonNullable<ReturnType<typeof originalReview>>} | {ok:false;error:string} {
+export function parseReview(output:string,round=1,knownIds?:ReadonlySet<string>,trialCards?:ReadonlyMap<string,string>): {ok:true; review:NonNullable<ReturnType<typeof originalReview>>} | {ok:false;error:string} {
   const parsed=readReview(output);
   if (!parsed) return {ok:false,error:"结论与「## 必修」缺失、不完整或不一致"};
   if (round>1 && parsed.items.some(s=>category(s)===undefined)) return {ok:false,error:"第 2 轮起每条必修须另起一行写 类别：①、类别：② 或 类别：③"};
   if (parsed.items.some(s=>! /[^\s:：]+:\d+(?:-\d+)?/.test(s) || !/触发\s*[:：]/.test(s))) return {ok:false,error:"每条必修须有 文件:行 和 触发：条件"};
-  return {ok:true,review:{...classify(parsed,round),...ruleObservations(output,knownIds)}};
+  return {ok:true,review:{...classify(parsed,round,undefined,trialCards),...ruleObservations(output,knownIds)}};
 }

@@ -11,6 +11,7 @@ import { snapshot, differences } from "./snapshot.ts";
 import { executeRecheck, executeStaticReview, extensionMaterial, reviewKnowledgeMaterial, windowNoteMaterial } from "./review-call.ts";
 import { leadDecision, recheckInput } from "./lead.ts";
 import { recheckResult, rootReview } from "./recheck.ts";
+import { reviewHintReplies, withoutReturnHints } from "./hints.ts";
 import { state } from "./state.ts";
 import { knowledgeWarnings, snapshotProject } from "./knowledge.ts";
 import { Ledger, locked, type Check, type Entry, type Outcome } from "./store.ts";
@@ -90,9 +91,10 @@ export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promi
   }) : [];
   const priorItems = prior?.value?.items as string[] | undefined, priorNumbers = prior?.value?.itemNumbers as number[] | undefined;
   const priorMust = priorNumbers?.length && priorItems?.length===priorNumbers.length ?
-    priorItems.map((item,i)=>`第 ${priorNumbers[i]} 条：${item}`).join("\n") : previous?.todo || "无";
+    priorItems.map((item,i)=>`第 ${priorNumbers[i]} 条：${item}`).join("\n") : withoutReturnHints(previous?.todo) || "无";
   const display=(paths:string[])=>paths.map(p=>/[\r\n\t]/.test(p) ? JSON.stringify(p) : p).join("\n");
-  const knowledge = reviewKnowledgeMaterial(l.task,base,changed);
+  const knowledge = reviewKnowledgeMaterial(l.task,base,changed), round=returns.length+1;
+  const {hintReplies,material:hintMaterial}=reviewHintReplies(l,{round,previous,cards:knowledge.trialCards,test:checked.check});
   const input=[...knowledge.migration,"## 提示词原文",b.prompt,"## 验收标准",b.acceptance || "无",...knowledge.material,...extensionMaterial(t),
     "## 本轮改动",...(previous && !same ? ["起点或需求已变化，以下为起点至交付的完整 diff。"] : []),diff("--diff-filter=d") || "（无改动）",
     "## 删除的文件",deleted.join("\n") || "无","## 新增文件",display(added) || "无",
@@ -100,15 +102,16 @@ export async function check(l:Ledger,j:Entry,b:ReturnType<typeof binding>):Promi
     "## 开发方交付说明",delivery?.note || "无",
     "## 本人答复",l.rows.filter(r=>r.type==="答复").map(r=>`${r.at}\n${r.text}`).join("\n\n") || "无",...windowNoteMaterial(l.rows),
     "## 复测结果",reviewTestSummary(test,checked.check,l.checks),...(checked.flaky ? [`不稳：同一提交复测${checked.value?.rerun || "超时"}后重跑通过。`] : []),
-    "## 上一轮必修",priorMust,"## 开发方回复",delivery?.note || "无",...(t.版式 ? ["## 版式草图",b.sketch,"## 交付截图",...b.images] : [])].join("\n\n");
-  const round=returns.length+1;
+    "## 上一轮必修",priorMust,"## 开发方回复",delivery?.note || "无",...hintMaterial,
+    ...(t.版式 ? ["## 版式草图",b.sketch,"## 交付截图",...b.images] : [])].join("\n\n");
   if (knowledge.chosen.length) locked(l.dir,current=>{
     for (const card of knowledge.chosen) current.add({type:"规则推送",channel:"review-auto",ref:j.n,sha,value:{ruleId:card.id,ruleHash:card.hash,round}});
   });
-  const out=await executeStaticReview(t,sha,round,j.n,input,b.images,t.limits.开发评审.timeoutMin*60000,new Set(Object.keys(knowledge.hashes)));
+  const out=await executeStaticReview(t,sha,round,j.n,input,b.images,t.limits.开发评审.timeoutMin*60000,
+    new Set(Object.keys(knowledge.hashes)),knowledge.trialCards);
   verify(); const r=out.review,{attempt}=checked.check;
   if (!r) return {result:"失败",kind:"重试",text:out.error,check:rec({result:"失败",detail:out.error,evidence:out.evidence,attempt})};
   const result=r.mustFix.length ? "必修" : "通过";
-  return {result,blocker:r.blocker,value:{items:r.mustFix,itemNumbers:r.itemNumbers,minor:r.minor,questions:r.questions,ruleReceipt:r.ruleReceipt,acceptedObjections:r.acceptedObjections,unfixed:r.unfixed,round,ruleHashes:knowledge.hashes},
+  return {result,blocker:r.blocker,value:{items:r.mustFix,itemNumbers:r.itemNumbers,minor:r.minor,questions:r.questions,ruleReceipt:r.ruleReceipt,acceptedObjections:r.acceptedObjections,unfixed:r.unfixed,round,ruleHashes:knowledge.hashes,hints:r.hints,hintReplies},
     check:rec({result,detail:r.mustFix.join("\n"),evidence:out.evidence,attempt})};
 }

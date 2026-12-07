@@ -7,7 +7,7 @@ import { historicalFile, historyEnv } from "../infra/git.ts";
 import type { Config } from "../infra/config.ts";
 import { localLink, markdownLinks } from "../infra/markdown.ts";
 import { knowledgeFor, reviewKnowledge } from "./knowledge.ts";
-import { coexistence } from "./knowledge-format.ts";
+import { coexistence, trialRule } from "./knowledge-format.ts";
 import { run } from "./run.ts";
 import { originalReview, parseReview } from "./review-parse.ts";
 import type { Entry, Task } from "./store.ts";
@@ -43,7 +43,8 @@ export function reviewKnowledgeMaterial(t: Task, base: string, diff: string[]) {
     "先核对本轮命中，必要时用只读 read 查阅下列快照，勿从工作区重读规则。🟡仅供参考，不得仅凭其列必修。",index.join("\n")] : []),
     ...chosen.map(card=>`### 硬贴规则 ${card.id}\n\n${fenced(card.text,"markdown")}`)];
   const hashes = Object.fromEntries(k.cards.map(c=>[c.id,c.hash]));
-  return {migration,material,chosen,hashes};
+  const trialCards = new Map(k.cards.filter(c=>c.status===trialRule).map(c=>[c.id,c.text]));
+  return {migration,material,chosen,hashes,trialCards};
 }
 export function extensionMaterial(t: Task) {
   if (!t.extensions || !Object.keys(t.extensions.fields).length) return [];
@@ -79,7 +80,8 @@ export async function executeRecheck(t:Task,round:number,action:number,input:str
   atomicWrite(log,result.output);
   return {reply:result.stdout,error:contextError(dir,session)?.raw || (result.code || result.killed ? result.output || "复核调用失败或超时" : undefined),evidence:[path,log]};
 }
-export async function executeStaticReview(t:Task,sha:string,round:number,attempt:number,input:string,images:string[],timeoutMs:number,knownRuleIds?: ReadonlySet<string>) {
+export async function executeStaticReview(t:Task,sha:string,round:number,attempt:number,input:string,images:string[],timeoutMs:number,
+  knownRuleIds?: ReadonlySet<string>,trialCards?: ReadonlyMap<string,string>) {
   const evidence:string[]=[], deadline=Date.now()+timeoutMs, cmd=t.config.reviewerCmd;
   const save=(name:string,text:string)=>{const path=join(t.dir,name); atomicWrite(path,text); evidence.push(path); return path;};
   const call=async (path:string,reformat=false)=>{
@@ -93,10 +95,10 @@ export async function executeStaticReview(t:Task,sha:string,round:number,attempt
   atomicWrite(join(t.dir,`review-input-r${round}.md`),input); // 旧复盘入口按轮次读取输入。
   const result=await call(save(`review-input-r${round}-a${attempt}.md`,input));
   if (result.code || result.killed || result.overflow) return {error:result.overflow || result.output || "评审调用失败或超时",evidence};
-  const parsed=parseReview(result.stdout,round,knownRuleIds); if (parsed.ok===true) return {review:parsed.review,evidence};
+  const parsed=parseReview(result.stdout,round,knownRuleIds,trialCards); if (parsed.ok===true) return {review:parsed.review,evidence};
   const repaired=await call(save(`review-reformat-r${round}-a${attempt}.md`,`第 ${round} 轮。只重排下列原文，不能重新审查、改结论或改条数。解析报错：${parsed.error}\n\n${result.stdout}`),true);
   const reformat=evidence.pop(); if (reformat) evidence.unshift(reformat); // 对外最后一份评审证据仍是原文。
   // 重排是找回格式，不是另一张放行票。从原文能确认的判定才可登记。
-  const original=originalReview(result.stdout,round,repaired.code || repaired.killed || repaired.overflow ? undefined : repaired.stdout,knownRuleIds);
+  const original=originalReview(result.stdout,round,repaired.code || repaired.killed || repaired.overflow ? undefined : repaired.stdout,knownRuleIds,trialCards);
   return original ? {review:original,evidence} : {error:parsed.error+"：原文不能安全判定结论",evidence};
 }
