@@ -63,6 +63,10 @@ test("开工只复盘同项目上一批；同批多个执行、多轮及重读�
   assert.equal(opened.history.query.matched,1);
   assert.equal(opened.history.query.execution,next.id);
   assert.equal(opened.previous?.batch,"docs/batches/批乙");
+  const priorEntry = opened.previous?.executions[0];
+  assert(priorEntry && "rounds" in priorEntry);
+  assert.deepEqual(priorEntry.rounds,{reviewRounds:"无记录",firstRoundMustFix:"无记录",retestCount:"无记录",retestDurationMs:"无记录",outcome:"无记录"},
+    "旧检查投影保留信号，但不冒充逐执行的账本读数");
   const signals = opened.previous!.executions.flatMap(e=>e.signals);
   assert.deepEqual(new Set(signals.map(s=>s.kind)),new Set(["必修","小问题","需求疑问","复测失败","停下原因","运行差异","收尾笔记","窗口原话"]));
   assert(signals.every(s=>existsSync(s.source.file)));
@@ -402,7 +406,9 @@ test("K4 A1：月报取各子仓 dev 历史，开工与查询区分同名批次�
   });
   f.execution(f.batch("同名",f.other),"outside",now-1,{root:f.other}).pass();
   const p=f.run("月报"), m=p.month?.snapshot;
-  assert(m); assert.deepEqual(m.executions.map(e=>[e.id,e.repo]),[["server-exec",server],["web-exec",web]]);
+  assert(m); assert.deepEqual(m.executions.map(e=>[e.id,e.repo,e.rounds.reviewRounds]),[
+    ["server-exec",server,"无记录"],["web-exec",web,"无记录"]
+  ]);
   assert.deepEqual([p.history.query.execution,p.history.query.available],["web-exec",true]);
   assert.equal(m.acceptanceBacklog,4);
   assert.equal(m.escapes.count,1); assert.equal(m.escapes.unknownAttribution,1);
@@ -449,19 +455,30 @@ test("月报口径含分母、未知、审核出处和剪枝；当月重复开�
   const r1=f.execution(a,"a",now-days(8),{loop:{facts:{stops:[stop],resumes:1}}}); r1.reviewed(1,true); r1.check("复测","通过"); r1.reviewed(2);
   r1.check("合入","已合入",{detail:JSON.stringify({devAfter:merged})});
   const r2=f.execution(b,"b",now-days(7)); r2.pass();
-  f.execution(legacy,"old",now-days(6),{loop:{facts:undefined,durations:{}}});
+  f.execution(legacy,"old",now-days(6),{loop:{facts:undefined,durations:{}}}).reviewed(1,true);
+  for (const r of [r1,r2]) {
+    const task = JSON.parse(read(join(r.dir,"task.json"))), first = r===r1 ? "必修" : "通过", began = Date.parse(task.createdAt);
+    const rows = [{type:"开工",task},{type:"开始",step:"复测"},{type:"复测",ref:2,check:{result:"通过"}},
+      {type:"评审",check:{result:first},value:{round:1,items:r===r1 ? ["必修 1"] : []}},
+      ...(r===r1 ? [{type:"评审",check:{result:"通过"},value:{round:2}},{type:"合入",result:"成功"}] : [])];
+    jsonl(join(r.dir,"ledger.jsonl"),rows.map((row,i)=>({...row,n:i+1,at:at(began+i*1000)})));
+  }
   write(join(f.repo,"issues/【history】/【bug】漏网.md"),`# 【bug】漏网\n状态：已解决\n引入批次：a，${commit}\n`);
   write(join(f.repo,"docs/分析-评审误报回查.md"),`| [a](<${r1.index}:1>) | [R1／1](<dummy>) | 原因 | 报过头 |\n`);
   write(join(f.repo,"docs/功能清单.md"),"### F1 删\n状态：已删除\n");
   write(join(f.repo,"docs/功能地图.md"),"### S1 不再有效\n所属功能：F1\n脚本：e2e/S1.mjs\n");
   const p=f.run("开工"), m=p.month?.snapshot;
   assert(m); assert.equal(m.intervention.value,1); assert.equal(m.intervention.unknown,1); assert.equal(m.flowFailures.byReason.模型出错,1);
-  assert.equal(m.firstMustFix.value,0.5); assert.equal(m.repairRounds.value,1.5); assert.equal(m.escapes.count,1);
+  assert.deepEqual(m.executions.map(e=>[e.id,e.rounds.reviewRounds,e.rounds.firstRoundMustFix]),[["a",2,1],["b",1,0],["old","无记录","无记录"]]);
+  assert.deepEqual([m.firstMustFix.value,m.firstMustFix.unknown],[0.5,1]);
+  assert.deepEqual([m.repairRounds.value,m.repairRounds.unknown],[1.5,1]); assert.equal(m.escapes.count,1);
   assert.equal(m.escapes.evidence[0].enteredDev.kind,"合入流水");
   assert.equal(m.durationMs.total.value,2000); assert.equal(m.durationMs.total.unknown,1); assert.equal(m.falsePositives.denominator,1);
   assert.equal(m.falsePositives.value,1); assert(m.pruning.some(c=>c.kind==="地图剪枝"));
   f.apply("开工",p); assert.equal(f.run("开工",[],now+days(1)).changes.filter(c=>c.kind==="月报").length,0);
+  assert(JSON.parse(read(p.month!.file)).executions.every((e:object)=>!("rounds" in e)),"归档不另存逐执行读数");
   const q=f.run("月报",[],now+days(1)); assert.equal(q.month?.snapshot?.generatedOn, day(now+days(1)));
+  assert.equal(q.month?.snapshot?.executions[0].rounds.reviewRounds,2);
   f.apply("月报",q,[],now+days(1)); assert.equal(readdirSync(join(f.repo,".dev-loop-coord/monthly")).length,2);
 });
 

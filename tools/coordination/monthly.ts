@@ -1,10 +1,12 @@
 import { join, resolve } from "node:path";
 import { array, day, days, object, ref, str, time } from "./files.ts";
-import { official, roundOf, statusRef, taskRef, type Execution, type Project } from "./history.ts";
+import { official, roundOf, statusRef, type Execution, type Project } from "./history.ts";
 import { introducedRun, type Issue } from "./issues.ts";
 import { links } from "./markdown.ts";
 import { facts, stops, type registeredCandidates, type Collected } from "./signals.ts";
 import type { health } from "./health.ts";
+import type { GateCard } from "./knowledge-gate.ts";
+import { newActiveRules, profileRounds, type RoundExecution } from "./rounds.ts";
 
 function ratio(numerator:number, denominator:number, unknown:number, basis:string) {
   return {numerator,denominator,unknown,value:denominator ? numerator / denominator : null,basis};
@@ -43,20 +45,19 @@ function audits(project: Project, history: Collected[]) {
   return given;
 }
 
-export function monthly(project: Project, month: string, today: number, history: Collected[], list: Issue[], cs: ReturnType<typeof registeredCandidates>, inspection: ReturnType<typeof health>) {
-  const entries = history.filter(h => h.run.started !== undefined && day(h.run.started).startsWith(month));
-  const runs = entries.map(h=>h.run), ids = new Set(runs.map(r=>r.id));
+export function monthly(project: Project, month: string, today: number, history: Collected[], list: Issue[], cs: ReturnType<typeof registeredCandidates>, inspection: ReturnType<typeof health>, observations: RoundExecution[], cards: GateCard[]) {
+  const executions = observations.filter(r=>r.started!==undefined && day(r.started).slice(0,7)===month);
+  const ids = new Set(executions.map(r=>r.id)), entries = history.filter(h=>ids.has(h.run.id));
+  const runs = entries.map(h=>h.run);
   const stopped = runs.filter(r=>stops(r).length), knownStops = runs.filter(r=>Array.isArray(facts(r).stops)), resumed = stopped.filter(r=>stops(r).some(s=>s.resolvedBy === "续跑"));
   const flow = runs.flatMap(r=>array(facts(r).stops).map(object).flatMap((s,i)=>{
     const kind = time(s.at) === undefined ? undefined : flowType(str(s.reason),str(s.step),str(s.message));
     return kind ? [{kind,execution:r.id,reason:s.reason,source:statusRef(r,`loop.facts.stops[${i}]`)}] : [];
   }));
   const reviewed = runs.filter(r=>r.checks.some(official));
-  const first = reviewed.flatMap(r=>{
-    const c = r.checks.find(c=>c.step === "评审");
-    return r.ledgerOK && c && official(c) && (roundOf(c) ?? 1) === 1 ? [{execution:r.id, result:c.result, source:c.source}] : [];
-  });
-  const rounds = reviewed.filter(r=>r.ledgerOK).map(r=>({execution:r.id, count:r.checks.filter(official).length, source:ref(join(r.dir,"checks.jsonl"))}));
+  const first = executions.flatMap(({id,source,rounds})=>typeof rounds.firstRoundMustFix==="number" ?
+    [{execution:id,result:rounds.firstRoundMustFix>0 ? "必修" : "通过",source}] : []);
+  const rounds = executions.flatMap(r=>typeof r.rounds.reviewRounds==="number" ? [r.rounds.reviewRounds] : []);
   const devTips = new Map<string,string|undefined>();
   const attribution = list.filter(issue=>issue.bug).map(issue=>({issue,binding:introducedRun(project,issue,devTips)}));
   const escaped = attribution.flatMap(({issue,binding})=>binding && ids.has(binding.run.id) ? [{source:ref(issue.file), execution:binding.run.id,
@@ -76,13 +77,14 @@ export function monthly(project: Project, month: string, today: number, history:
     if (new Set(falseMatches.map(x=>x.h.run.batch!.key)).size >= 2) pruning.push({kind:"反复误报",key:c.key,
       message:`独立回查在不同批次认定报过头；${c.decision?.landing || "尚未绑定规则"}，请本人核对去留。`,sources:falseMatches.map(x=>x.source)});
   }
-  return {protocol:"coordinate-month/1",project:project.root,month,generatedOn:day(today), scope:"本机日历月内启动的登记执行；以生成时能读到的事实为准",
-    executions:runs.map(r=>({id:r.id,source:taskRef(r),...(project.multiRepo && {repo:r.repo})})), unknownStart:history.length - history.filter(h=>h.run.started !== undefined).length,
+  const archive = {protocol:"coordinate-month/1",project:project.root,month,generatedOn:day(today), scope:"本机日历月内启动的登记执行；以生成时能读到的事实为准",
+    executions:executions.map(({id,repo,source})=>({id,source,...(project.multiRepo && {repo})})), unknownStart:observations.filter(r=>r.started===undefined).length,
     intervention:{...ratio(resumed.length,stopped.length,runs.length-knownStops.length,"分母：有 facts.stops 的执行；分子：至少一条 resolvedBy=续跑，包含本人确认交付"), evidence:stopped.map(r=>statusRef(r,"loop.facts.stops"))},
     flowFailures:{events:flow, byReason:Object.fromEntries(["停下没交付","模型出错","评审调用故障","外部环境故障"].map(k=>[k,flow.filter(f=>f.kind===k).length])),
       denominator:knownStops.length,unknown:runs.length-knownStops.length,basis:"按停下事件计，分母是有停下历史字段的执行；不计产品失败、仅重试未停下或主动停止"},
-    firstMustFix:{...ratio(first.filter(f=>f.result === "必修").length,first.length,runs.length-first.length,"分母：首轮明确通过或有必修；首轮未结束不补造结论"),evidence:first},
-    repairRounds:{...ratio(rounds.reduce((a,r)=>a+r.count,0),rounds.length,runs.length-rounds.length,"累计有正式结论的评审轮次 / 有完整流水且产出评审结论的执行，不计一次调用内重试"),evidence:rounds},
+    firstMustFix:{...ratio(first.filter(f=>f.result === "必修").length,first.length,executions.length-first.length,"分母：有账本首轮必修条数的执行；首轮通过计 0 条，缺记录不计入"),evidence:first},
+    repairRounds:{...ratio(rounds.reduce((a,b)=>a+b,0),rounds.length,executions.length-rounds.length,"有正式结论的不同评审轮次之和 / 有评审轮次记录的执行，不重复计同轮重评或复核"),
+      evidence:executions.filter(r=>typeof r.rounds.reviewRounds==="number").map(({id,source})=>({execution:id,source}))},
     escapes:{count:escaped.length,denominator:reviewed.length,unknownAttribution:attribution.filter(({issue,binding})=>!binding && !/^非\s*dev-loop/.test(issue.introduced)).length,
       basis:"按有引入记录且随本月执行最终通过版本进入 dev 的 bug 单计；分母只说明有评审的执行样本，不是漏网率，未建单不可见",evidence:escaped},
     durationMs:{development:median(development,completed.length),total:median(total,completed.length),denominator:completed.length,
@@ -91,4 +93,7 @@ export function monthly(project: Project, month: string, today: number, history:
       observedMustFix:must.size,evidence:scored.map(({verdict,source})=>({verdict,source})),partialReviewSource:entries.some(h=>h.gaps.some(g=>g.kind === "必修"))},
     acceptanceBacklog:project.batches.filter(b=>/^\uFEFF?状态\s*[:：]\s*待验(?:收)?[\r\n]|^\uFEFF?状态\s*[:：]\s*待验(?:收)?$/.test(project.read.text(b.acceptance)||"")).length,
     pruning, pruningNote:"仅提候选；没有明确观测、规则关联或回查的部分未知，不推断规则无效。未安排独立定时服务或月度压测。"};
+  // 保留原月度汇总的归档；逐执行读数和规则名单仅随本次现算结果返回。
+  return {archive,snapshot:{...archive,executions:archive.executions.map((entry,i)=>({...entry,profile:executions[i].profile,rounds:executions[i].rounds})),
+    profiles:profileRounds(executions,project.multiRepo),newActiveRules:newActiveRules(cards,month)}};
 }
