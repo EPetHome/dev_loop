@@ -15,7 +15,7 @@ import { buildRecheckInput, rootReview } from "./recheck.ts";
 
 export const leadTools = {
   lead_say:"发话", lead_rerun:"重跑", lead_cancel:"取消", lead_recheck:"复核", lead_receive:"收货",
-  lead_add_round:"加轮", lead_reopen:"重开会话", lead_later:"稍后", lead_escalate:"上报", lead_finish:"收尾"
+  lead_add_round:"加轮", lead_reopen:"重开会话", lead_later:"稍后", lead_close:"结案", lead_escalate:"上报", lead_finish:"收尾"
 } as const;
 export const reruns = ["准备","复测","评审","收货","释放"] as const, cancels = ["复测","评审"] as const,
   finishes = ["合入","部署","推送"] as const, modes = ["窗口","新会话"] as const,
@@ -107,7 +107,7 @@ const fields:Record<LeadAction,Record<string,(v:unknown)=>boolean>>={
   重跑:{...sha,step:oneOf(reruns)},取消:{...sha,step:oneOf(cancels)},收货:sha,
   复核:{...sha,review:rowNumber,items:v=>list(v,n=>n===0 || rowNumber(n),1),acceptance:v=>list(v,text),answers:v=>list(v,rowNumber),
     ranges:v=>list(v,r=>isObject(r) && ["任务单","验收"].includes(r.file) && rowNumber(r.from) && rowNumber(r.to) && r.from<=r.to),objection:v=>typeof v==="boolean"},
-  加轮:{...sha,level:isRound,signal:oneOf(approaches)},重开会话:{mode:oneOf(modes)},稍后:{minutes:v=>rowNumber(v) && Number(v)<=120},
+  加轮:{...sha,level:isRound,signal:oneOf(approaches)},重开会话:{mode:oneOf(modes)},稍后:{minutes:v=>rowNumber(v) && Number(v)<=120},结案:{},
   上报:{wait:oneOf(waits),question:text,options:v=>list(v,text,2,4),recommend:text,rows:v=>list(v,rowNumber,1),impact:text},收尾:{...sha,step:oneOf(finishes)}
 };
 const trimSpace=(s:string)=>s.trim().replace(/\s+/g," ");
@@ -236,9 +236,18 @@ export function leadAction(dir:string,wake:number,action:string,params:unknown,n
     if (elapsed>=s.t.config.lead!.timeoutMin*minute) return reject("叫醒已结束");
     if (b.exhausted || b.durationMs+elapsed>=b.minutesLimit*minute) {leadWatchdog(l,now,s,undefined,elapsed);return reject("组长预算已用完");}
     try {
-      const name=action as LeadAction, p=normalize(name,params), key=JSON.stringify(p);
-      const prior=l.rows.find(r=>leadDecision(r) && r.action===name && JSON.stringify(r.params)===key);
-      if (prior) return {accepted:true,row:prior.n,message:`已执行过 #${prior.n}`};
+      const name=action as LeadAction, p=normalize(name,params);
+      if (name==="结案") {
+        // 结案不能用旧动作回执跳过对已关闭触发的核对。
+        const pending=new Set(pendingTriggers(l).map(r=>r.n));
+        for (const n of p.for as number[]) {
+          if (!rowAt(l,n)) return reject(`触发 #${n} 不存在`);
+          if (!pending.has(n)) return reject(`触发 #${n} 已关闭或不再有效`);
+        }
+      } else {
+        const key=JSON.stringify(p), prior=l.rows.find(r=>leadDecision(r) && r.action===name && JSON.stringify(r.params)===key);
+        if (prior) return {accepted:true,row:prior.n,message:`已执行过 #${prior.n}`};
+      }
       if (Object.hasOwn(p,"sha") && p.sha!==scene(l)) return reject("现场已变化");
       if (!p.for.every((n:number)=>start.events?.includes(n))) return reject("for 须指向本次叫醒的触发");
       const retryOf=(s.released || name==="上报") ? finishCause(l,s,p.for) : undefined;
@@ -382,6 +391,7 @@ export function wakeSummary(l:Ledger,j:Entry,s:CardState) {
     "- 收货：可请求；由收货 worker 做范围检查",
     ...roundLevels.map(level=>`- 加轮 ${level}：${disposition(roundError(s,level))}；还剩 ${Math.max(0,cfg.extraRounds[level]-extraUsed(s,level))}`),
     "- 重开会话：可用",`- 稍后：${disposition(b.wakes+1>=b.limit ? "叫醒次数已到上限" : undefined)}`,
+    "- 结案：确认无需组长处理时使用，只关闭引用的触发",
     "- 上报：可用；轮数用完须有仍用完的对应触发",...finishes.map(step=>`- 收尾 ${step}：${disposition(finishError(l,s,step))}`)
   ];
   return lines.join("\n")+"\n";

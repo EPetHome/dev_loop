@@ -17,7 +17,7 @@ const schemas={
   lead_recheck:{sha,review:line,items:list(integer(0),1),acceptance:list(text),answers:list(line),
     ranges:list(object({file:oneOf(["任务单","验收"]),from:line,to:line})),objection:{type:"boolean"}},
   lead_receive:{sha}, lead_add_round:{level:oneOf(roundLevels),sha,signal:oneOf(approaches)}, lead_reopen:{mode:oneOf(modes)},
-  lead_later:{minutes:integer(1,120)},
+  lead_later:{minutes:integer(1,120)}, lead_close:{},
   lead_escalate:{wait:oneOf(waits),question:text,options:list(text,2,4),recommend:text,rows:list(line,1),impact:text},
   lead_finish:{step:oneOf(finishes),sha}
 };
@@ -28,6 +28,7 @@ const descriptions={
   lead_recheck:"按当前评审的原编号请求复核。0 表示阻断疑问；只选编号、答复行号、原文行段和是否贴开发异议。",
   lead_receive:"请求收货工具检查范围并登记开发成果。", lead_add_round:"额度用完时给指定步骤加一轮，记录做法和依据。",
   lead_reopen:"重开开发窗口，或换一个开发会话。", lead_later:"延期处理 for 列出的触发，到点后按原原因重新叫醒。",
+  lead_close:"确认没有要组长做的事时，关闭 for 列出的触发，不再为这些触发叫醒。",
   lead_escalate:"把组长不能决定的事交给本人或 PA。列出选项、推荐、依据行号和影响。",
   lead_finish:"只在授权和证据齐全时请求程序收尾，不能接受未验证或放过必修。"
 };

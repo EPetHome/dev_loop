@@ -31,7 +31,7 @@ export interface Check extends Hashes, ReturnType<typeof span> {
   commit:string; tree:string; step:string; result:string; evidence:string[]; detail?:string; attempt?:string; unit?:string; missingScenarios?:string[];
 }
 export type Step = "准备"|"开窗口"|"收货"|"复测"|"评审"|"合入"|"部署"|"推送"|"释放"|"放弃"|"陪跑"|"退回"|"组长";
-export type LeadAction = "发话"|"重跑"|"取消"|"复核"|"收货"|"加轮"|"重开会话"|"稍后"|"上报"|"收尾";
+export type LeadAction = "发话"|"重跑"|"取消"|"复核"|"收货"|"加轮"|"重开会话"|"稍后"|"结案"|"上报"|"收尾";
 export interface LeadQuote { source:"任务单"|"答复"; ref:number; text:string; hash?:string }
 export type Kind = "重试"|"超时"|"产品"|"冲突"|"未知"|"环境"|"疑问";
 export type Wait = "需求疑问"|"轮数用完"|"开发推不动"|"环境修不好";

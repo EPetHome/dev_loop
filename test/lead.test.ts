@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { fixture, fakeLead, fakeLeadActions, until, write, writeFixtureScript, NODE, ROOT, sq } from "./helpers.ts";
 import { locked, Ledger, type Entry } from "../src/core/store.ts";
 import { tick } from "../src/cli/tick.ts";
-import { budget, leadAction, leadDecision, leadOutcome, origins, recheckReady, startLead, used } from "../src/core/lead.ts";
+import { budget, leadAction, leadDecision, leadOutcome, openTriggers, origins, recheckReady, startLead, used } from "../src/core/lead.ts";
+import registerLead from "../src/hosts/lead.ts";
+import { inbox, receiptWindow } from "./window-fixture.ts";
 import { inputPath, inputsByHash } from "../src/core/input-store.ts";
 import { state } from "../src/core/state.ts";
 import { alive, identity, signalProcess } from "../src/infra/exec.ts";
@@ -49,6 +51,23 @@ function applyAtWake(dir:string,trigger:Entry,...requests:[string,object][]) {
 }
 const reopen=(...ids:number[])=>({mode:"窗口",...reason(...ids)});
 const escalate=(...ids:number[])=>({wait:"轮数用完",question:"是否加一轮？",options:["加轮","保留现场"],recommend:"加轮",impact:"后续检查",rows:ids,...reason(...ids)});
+async function busyAnswer(f:Fixture) {
+  const x=await f.prepare(), {dir,executionId}=x, window=receiptWindow(x);
+  // 开工待办已送达，窗口正在处理这一轮。
+  locked(dir,l=>l.add({type:"送达",ref:l.last("窗口")!.n,sent:[l.open.n]}));
+  window.turn();
+  const e=event(dir,"开发会话异常");
+  assert.equal(applyAtWake(dir,e,["上报",{wait:"需求疑问",question:"是否保留旧入口？",options:["保留","移除"],
+    recommend:"保留",impact:"当前交付",rows:[e.n],...reason(e.n)}]).result,"完成");
+  assert.equal(state(book(dir),false).wait?.by,"组长");
+  const words="保留旧入口，继续开发。";
+  await f.call(["答复",executionId,"--话",words]);
+  const answer=book(dir).last("答复")!;
+  assert.equal(state(book(dir),false).wait,undefined);
+  window.flush();
+  assert.deepEqual(state(book(dir),false).undelivered.map(r=>r.n),[answer.n]);
+  return {x,dir,window,answer,words};
+}
 const afterMinutes=(r:Entry,value:number)=>Date.parse(r.at)+value*minute;
 const deliver=(dir:string)=>locked(dir,l=>{
   const sha=l.task.baseCommit;
@@ -62,6 +81,65 @@ function checkRow(l:Ledger,step:"复测"|"评审",result:string, extra:Partial<E
 
 describe("隔离组长动作与恢复",{concurrency:2},cases);
 function cases() {
+test("结案 A1/A3/A4 · 忙窗答复结案不再叫醒，答复照常送达，新事件仍叫醒",async t=>{
+  const f=fixture(t); fakeLeadActions(f,`if(has('答复')) act('结案',{reason:'答复交程序送达'}); else later();`);
+  const {x,dir,window,answer,words}=await busyAnswer(f), before=budget(book(dir))!.wakes;
+  const result=await runWake(f,dir), l=book(dir), wake=wakes(l).at(-1)!, close=l.last("组长动作");
+  const trigger=l.rows.find(r=>r.type==="事件" && r.event==="答复" && r.ref===answer.n)!;
+  assert.deepEqual(wake.events,[trigger.n]);
+  assert.equal(result.result,"完成");
+  assert.deepEqual([close?.action,close?.for,close?.reason,close?.until],["结案",[trigger.n],"答复交程序送达",undefined]);
+  assert.equal(budget(l)!.wakes,before+1);
+  const count=schedules(l).length;
+  for (const minutes of [0,2,24*60]) {
+    const now=afterMinutes(result,minutes);
+    pulse(f,dir,now);
+    const current=book(dir);
+    assert.deepEqual(openTriggers(current,now),[]);
+    assert.equal(schedules(current).length,count);
+  }
+  assert.deepEqual(state(book(dir),false).undelivered.map(r=>r.n),[answer.n]);
+  assert.deepEqual(inbox(x),[]);
+  window.settle(); window.flush();
+  assert.deepEqual(book(dir).last("送达")?.sent,[answer.n]);
+  assert.equal(inbox(x)[0]?.content,"本人答复："+words);
+  assert.equal(inbox(x)[0]?.triggerTurn,true);
+
+  const newer=event(dir,"工具失败",{step:"复测",sha:deliver(dir)});
+  assert.equal((await runWake(f,dir)).result,"完成");
+  assert.equal(schedules(book(dir)).length,count+1);
+  assert.deepEqual(wakes(book(dir)).at(-1)?.events,[newer.n]);
+});
+
+test("结案 A2 · 同样的忙窗答复稍后两分钟，到点仍因原触发叫醒",async t=>{
+  const f=fixture(t); fakeLeadActions(f,`act('稍后',{minutes:2});`);
+  const {dir,answer}=await busyAnswer(f);
+  assert.equal((await runWake(f,dir)).result,"完成");
+  const l=book(dir), later=l.last("组长动作")!, trigger=l.rows.find(r=>r.type==="事件" && r.event==="答复" && r.ref===answer.n)!;
+  assert.equal(later.until,afterMinutes(later,2));
+  pulse(f,dir,later.until!-1);
+  assert.equal(schedules(book(dir)).length,schedules(l).length);
+  assert.equal((await runWake(f,dir,later.until)).result,"完成");
+  assert.deepEqual(wakes(book(dir)).at(-1)?.events,[later.n]);
+  assert.deepEqual(origins(book(dir),later).map(r=>r.n),[trigger.n]);
+  assert.deepEqual(state(book(dir),false).undelivered.map(r=>r.n),[answer.n]);
+});
+
+test("结案 A5/A6 · CLI 受理结案，拒绝不存在或已关闭的触发且不落动作",async t=>{
+  const f=fixture(t), {dir,worktree}=await prepared(f);
+  const first=event(dir,"开发会话异常"), other=event(dir,"输入读不到");
+  const wake=locked(dir,l=>startLead(l,l.add({type:"调度",step:"组长",events:[first.n,other.n]})));
+  const close=(...ids:number[])=>f.cli(["组长","结案","--json",JSON.stringify(reason(...ids))],worktree,
+    {LOOP_TASK_DIR:dir,LOOP_LEAD_WAKE:String(wake.n),LOOP_ROLE:"组长"});
+  await assert.rejects(close(first.n,other.n+100),/触发.*不存在/);
+  assert.equal(decisions(book(dir)).length,0);
+  const {accepted,row}=JSON.parse((await close(first.n)).stdout);
+  assert.equal(accepted,true);
+  await assert.rejects(close(first.n),/触发.*已关闭/);
+  assert.deepEqual(decisions(book(dir)).map(r=>[r.n,r.action,r.for]),[[row,"结案",[first.n]]]);
+  assert.deepEqual(openTriggers(book(dir)).map(r=>r.n),[other.n]);
+});
+
 test("A1 两次空转上报，答复重置预算并再次叫醒",async t=>{
   const f=fixture(t); fakeLead(f,quiet); const {dir,executionId}=await prepared(f);
   event(dir,"开发会话异常");
@@ -220,7 +298,7 @@ test("A9 Esc、同批名额及前置等待均不记停滞、不叫醒",async t=>
   }
 });
 
-test("原 A10 Pi 调用只指定一个扩展和十四个工具",async t=>{
+test("原 A10 / 结案 A6 · Pi 只指定一个扩展和十五个工具，结案只收 reason 和 for",async t=>{
   const f=fixture(t,{config:{lead:{}}});
   const cmd=writeFixtureScript(join(f.base,"capture-pi.cjs"),"node",`require('node:fs').writeFileSync(process.env.LOOP_TASK_DIR+'/pi',JSON.stringify({args:process.argv.slice(2),role:process.env.LOOP_ROLE,wake:process.env.LOOP_LEAD_WAKE,cwd:process.cwd()}));`);
   f.env.PI_BIN=cmd;
@@ -228,8 +306,14 @@ test("原 A10 Pi 调用只指定一个扩展和十四个工具",async t=>{
   const {args,role,wake,cwd}=JSON.parse(readFileSync(join(dir,"pi"),"utf8"));
   assert.equal(role,"组长");assert.equal(cwd,worktree);assert.equal(Number(wake),wakes(book(dir))[0].n);
   assert(args.includes("--no-extensions"));assert.match(args[args.indexOf("-e")+1],/\/src\/hosts\/lead\.ts$/);
-  assert.deepEqual(args[args.indexOf("--tools")+1].split(","),["read","grep","find","ls","lead_say","lead_rerun","lead_cancel","lead_recheck","lead_receive","lead_add_round","lead_reopen","lead_later","lead_escalate","lead_finish"]);
+  assert.deepEqual(args[args.indexOf("--tools")+1].split(","),["read","grep","find","ls","lead_say","lead_rerun","lead_cancel","lead_recheck","lead_receive","lead_add_round","lead_reopen","lead_later","lead_close","lead_escalate","lead_finish"]);
   assert.equal(args.at(-1),"@"+join(dir,"lead",`wake-${wake}.md`));
+  const tools=new Map<string,object>();
+  registerLead({registerTool:tool=>tools.set(tool.name,tool.parameters)});
+  const schema=tools.get("lead_close") as {properties:object;required:string[];additionalProperties:boolean};
+  assert.deepEqual(Object.keys(schema.properties),["reason","for"]);
+  assert.deepEqual(schema.required,["reason","for"]);
+  assert.equal(schema.additionalProperties,false);
 });
 
 test("D1 两条道同时认领；忽略旧交付事件；取消只作废当前检查",async t=>{
