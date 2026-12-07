@@ -37,6 +37,7 @@
 
 ## 开发方式
 
+- 生产和开发分开：跑卡只用生产副本 `/Users/Admin/Desktop/dev-loop-prod`（本仓库的克隆，固定在一个提交上；PA 投递、开工技能、定时任务都指向它），本仓库只用来开发 loop。合进 dev 不等于上线：生产由 `tools/promote.ts` 定时检查，没有活动卡、新合入都过了评审时自动升级（本人 12-07 要求自动，不再逐次同意）。出问题由本人说「回退」，协调方运行 `node /Users/Admin/Desktop/dev-loop-prod/tools/promote.ts 回退`。条件和日志见 README「生产和开发分开」。
 - 用 pi：sol（max）开发，astra（xhigh）评审。提示词放在 `docs/prompt/`，启动命令发在聊天里，不写进提示词文件。
 - 会变的写法看外部文档，每次先读，不抄进这里：需求、提示词、验收标准、开发卡、问题单的写法 → /Users/Admin/Desktop/dev-loop/docs/写法-需求提示词与验收标准.md；命令、字段、启动 → /Users/Admin/Desktop/dev-loop/README.md；项目自己的模型、工具和启动细节 → 项目的启动说明（Promate：coding/prompt/pi启动方式.md）。
 
