@@ -1,8 +1,21 @@
 // 只供自检的顺序准备/检查：用原 CLI 分派，省去这些步骤之间的 Node 启动。
-import { main } from "../src/cli/main.ts";
+import { pathToFileURL } from "node:url";
 
 const [mode, target] = process.argv.slice(2);
-if (mode === "prepare") {
+const {main}=mode==="serve" && target ? await import(pathToFileURL(target).href) : await import("../src/cli/main.ts");
+if (mode === "serve") {
+  process.on("message",async ({args,dir,env}:any)=>{
+    try {
+      process.chdir(dir);
+      const requested=new Map<string,string|null>(env);
+      for (const k of Object.keys(process.env)) if (requested.get(k)==null) delete process.env[k];
+      for (const [k,v] of requested) if (v!=null) process.env[k]=v;
+      process.send!({value:await main(args)});
+    } catch(e:any) {
+      process.send!({error:{category:e.category || "工具内部错误",raw:e.message,result:e.result}});
+    }
+  });
+} else if (mode === "prepare") {
   const opened = await main(["启动", target]) as {executionId:string;taskDir:string};
   await main(["准备", opened.executionId]);
   console.log(JSON.stringify(opened));

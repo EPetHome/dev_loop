@@ -62,7 +62,7 @@ export async function openWindow(l:Ledger,start:Entry) {
 async function terminal(args:string[]) {
   const dir=process.env.LOOP_TASK_DIR!, ref=Number(process.env.LOOP_WINDOW_JOB);
   const child=locked(dir,l=>{
-    if (projectedStop(l) || !pendingStarts(l).some(r=>r.n===ref && r.step==="开窗口" && alive(r.owner))) return;
+    if (!l.task.config.lead || projectedStop(l) || !pendingStarts(l).some(r=>r.n===ref && r.step==="开窗口" && alive(r.owner))) return;
     const cmd=process.env.LOOP_LAUNCH_CMD || join(APP_ROOT,"bin/pi-dev"), p=spawn(cmd,args,{
       cwd:l.task.worktree,stdio:"inherit",env:{...process.env,LOOP_PI_WINDOW_OWNER:String(process.pid)}
     });

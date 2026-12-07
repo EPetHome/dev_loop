@@ -1,7 +1,7 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
-import { identity } from "../infra/exec.ts";
+import { identity, ownerProbe } from "../infra/exec.ts";
 import { atomicWrite, digest, ifPresent, readText } from "../infra/files.ts";
 import { wake } from "../infra/paths.ts";
 import { inside, safeRelative } from "../infra/config.ts";
@@ -56,24 +56,29 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
   pi.on("session_start",(_e,ctx)=>{
     const id=ctx.sessionManager.getSessionId();
     const opened=locked(dir,l=>{
-      if (projectedStop(l) || ctx.cwd!==l.task.worktree || id!==env.LOOP_EXPECT_SESSION
+      if (!l.task.config.lead || projectedStop(l) || ctx.cwd!==l.task.worktree || id!==env.LOOP_EXPECT_SESSION
         || !pendingStarts(l).some(r=>r.step==="开窗口" && r.n===ref) || state(l,false).windowLive) return;
       return l.add({type:"窗口",status:"开",ref,owner:identity(),file:ctx.sessionManager.getSessionFile(),value:{id}});
     });
     if (!opened) {ctx.shutdown?.(); return;} window=opened.n; unsaved=undefined; rules=undefined; wake(dir,env);
     timer=every(()=>{
       try {
-        const ui=ctx.hasUI && ctx.ui, l=new Ledger(dir), s=state(l,!!ui);
+        const ui=ctx.hasUI && ctx.ui, l=new Ledger(dir), live=ownerProbe();
+        const scene=state(l,false,undefined,live);
+        // 在跑步骤、等你和提问的标题只看账本现场；仅空闲标题有可能需要重新算证据。
+        const s=ui && !scene.running && !scene.queued && !scene.wait && !scene.question && !scene.stop && !scene.suspended && !scene.merged
+          ? state(l,true,undefined,live) : scene;
         if (s.stop) {ctx.shutdown?.(); return;}
         if (s.window?.n!==window) return;
-        const entries=s.undelivered;
+        const canStartTurn=!s.running || s.running.step==="开窗口";
+        const entries=s.undelivered.filter(r=>r.notice || canStartTurn);
         const receiptWindow=s.finishFrom && !s.todo.length;
-        const opening=!s.sent.length && !receiptWindow && env.LOOP_OPENING;
-        if (!sending && !s.busy && !s.wait && !s.suspended && (!s.running || s.running.step==="开窗口") && ctx.isIdle?.()!==false && (opening || entries.length)) {
+        const opening=canStartTurn && !s.sent.length && !receiptWindow && env.LOOP_OPENING;
+        if (!sending && !s.busy && !s.suspended && ctx.isIdle?.()!==false && (opening || entries.length)) {
           sending=true;
           try {
             const text=[opening ? readText(opening) : "",...entries.map(r=>r.todo)].filter(Boolean).join("\n\n");
-            pi.sendMessage({customType:"dev-loop-todo",content:text,display:true},{triggerTurn:true});
+            pi.sendMessage({customType:"dev-loop-todo",content:text,display:true},{triggerTurn:!!opening || entries.some(r=>!r.notice)});
             locked(dir,current=>current.add({type:"送达",ref:window,sent:entries.map(r=>r.n)})); wake(dir,env);
           } finally {sending=false;}
         }

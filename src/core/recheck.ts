@@ -18,6 +18,13 @@ export interface RecheckSources {
 }
 type Failure = {ok:false;error:string};
 type Verdict = "成立" | "不成立";
+export function rootReview(rows:readonly Entry[],r:Entry):Entry {
+  for (;;) {
+    const parent=rows.find(e=>e.n===r.value?.recheck?.of && e.n<r.n && e.type==="评审");
+    if (!parent) return r;
+    r=parent;
+  }
+}
 const validNumbers = (numbers:readonly number[]) => numbers.length>0 && new Set(numbers).size===numbers.length
   && numbers.every(n=>Number.isSafeInteger(n) && n>=0);
 

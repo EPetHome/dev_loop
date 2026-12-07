@@ -1,4 +1,4 @@
-import { test, type TestContext } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -13,11 +13,13 @@ const sceneFiles = ["test/proof-scenario.cjs","test/proof-fixture-helper.cjs",`$
 const unitFiles = ["test/proof-unit.cjs","test/proof-cases.cjs",...sceneFiles.slice(1)];
 const scene = {...common,scenario:"S3",checkpoint:"原单重投",test:"node test/proof-scenario.cjs",testFiles:sceneFiles};
 const unit = {...common,testName:"原单重投",test:"node test/proof-unit.cjs",testFiles:unitFiles};
-const build = `const fs=require('node:fs'), lock=JSON.parse(fs.readFileSync('src/lock.json','utf8'));
-if (!lock.dep) { console.error('离线依赖不可得：queue@old'); process.exit(2); }
-fs.mkdirSync('node_modules/queue',{recursive:true}); fs.mkdirSync('dist',{recursive:true});
-fs.writeFileSync('node_modules/queue/index.js', 'module.exports='+JSON.stringify(lock));
-fs.copyFileSync('src/inbox.cjs','dist/inbox.cjs'); console.log('built with '+lock.dep);`;
+// 历史版和修复版仍各自安装自己的依赖、构建产物；复制这两个文件只需现有的 setup shell。
+const build = `set -eu
+[ -s src/lock.json ] || { echo '离线依赖不可得：queue@old' >&2; exit 2; }
+mkdir -p node_modules/queue dist
+cp src/lock.json node_modules/queue/index.json
+cp src/inbox.cjs dist/inbox.cjs`;
+const setup = "sh src/build.sh";
 const inbox = (kind: "bug" | "fixed", extraStarts = 0) => `exports.inbox = notify => {
 const seen=new Set(), allowed=new Set();
 return (order,valid) => {
@@ -38,19 +40,19 @@ exports.observe=()=>{
   console.log(JSON.stringify({cwd:process.cwd(),home:process.env.HOME,tmp:process.env.TMPDIR,dep:lock.dep,key}));
   return messages.length;
 };`;
-const cases = `const {test}=require('node:test'),assert=require('node:assert/strict'),{observe,lock}=require('./proof-fixture-helper.cjs');
+const caseProgram = `const {test}=require('node:test'),assert=require('node:assert/strict'),{observe,lock}=require('./proof-fixture-helper.cjs');
 test('原单重投',t=>{
   assert.equal(Boolean(lock.earlierFailure),false,'首次拒绝前置断言');
   const actual=observe(),expected=1;
   t.diagnostic('observation:'+JSON.stringify({actual,expected})); assert.equal(actual,expected,'原单重投');
 });
 test('未选中的其他用例',()=>{ assert.fail('不应执行'); });`;
-function project(t: TestContext, {old = "bug", dep = "old", earlierFailure = false, buildError = false, caseSource = cases}: {
+function project(t: TestContext, {old = "bug", dep = "old", earlierFailure = false, buildError = false, caseSource = caseProgram}: {
   old?: "bug" | "fixed"; dep?: string | null; earlierFailure?: boolean; buildError?: boolean; caseSource?: string;
 } = {}) {
-  const f = fixture(t,{test:"true",config:{proofTestDirs:["test"],setup:"node src/build.cjs"}});
-  write(join(f.repo,"src/inbox.cjs"),inbox(old)); write(join(f.repo,"src/build.cjs"),build);
-  write(join(f.repo,"src/lock.json"),JSON.stringify({dep,earlierFailure}));
+  const f = fixture(t,{test:"true",config:{proofTestDirs:["test"],setup}});
+  write(join(f.repo,"src/inbox.cjs"),inbox(old)); write(join(f.repo,"src/build.sh"),build);
+  if (dep) write(join(f.repo,"src/lock.json"),JSON.stringify({dep,earlierFailure}));
   write(join(f.repo,"src/compile.cjs"),buildError ? "const = syntax failure\n" : "// valid\n");
   write(join(f.repo,".gitignore"),readText(join(f.repo,".gitignore"))+"node_modules/\n");
   f.git("add","src",".gitignore"); f.git("commit","-m","historical product");
@@ -66,8 +68,9 @@ function project(t: TestContext, {old = "bug", dep = "old", earlierFailure = fal
     mkdirSync(join(w,testDir),{recursive:true}); writeFileSync(join(w,testDir,"order.bin"),seed);
     return deliver(task.dir).commit;
   };
-  const receipt = async (task: ReturnType<typeof taskOf>, extraEnv?: NodeJS.ProcessEnv) =>
-    getOutput(await f.cli(["证明",task.executionId,"--json"],f.repo,extraEnv));
+  // 顺序证明复用本夹具的真实 CLI 宿主；并发调用及故障预加载仍由 f.call 另起进程。
+  const receipt = (task: ReturnType<typeof taskOf>, extraEnv?: NodeJS.ProcessEnv) =>
+    f.call(["证明",task.executionId],f.repo,extraEnv);
   const run = async (task: ReturnType<typeof taskOf>, extraEnv?: NodeJS.ProcessEnv) => (await receipt(task,extraEnv)).proofs;
   return {...f,oldCommit,batch,start,submit,receipt,run};
 }
@@ -75,6 +78,9 @@ const getOutput = ({stdout}: {stdout: string}) => JSON.parse(stdout);
 const checks = (dir: string) => checksOf(dir).filter(c => c.step === "防复发证明");
 const batchCount = (p: string) => [...readText(p).matchAll(/<!-- dev-loop-proof:/g)].length;
 
+// 两个独立临时项目可以并行；每个证明的旧红、新绿仍走真实隔离检出。
+describe("隔离防复发证明",{concurrency:2},cases);
+function cases() {
 test("A8：实际原单重投及定向单元测试；两版隔离、开工快照、释放后仍绑定交付", async t => {
   const f = project(t);
   const task = await f.start([{...scene,before:f.oldCommit.slice(0,8)},unit]);
@@ -213,7 +219,7 @@ test("历史构建目录指向用户目录时，不运行 setup；不执行外�
 
 test("必修 4：两端 setup 写本地 Git 配置，不触碰原仓库配置", async t => {
   const f = project(t), cfg = join(f.repo,".autoreview.json");
-  write(cfg,JSON.stringify({...getJson(cfg),setup:`node src/build.cjs &&
+  write(cfg,JSON.stringify({...getJson(cfg),setup:`${setup} &&
 if ! git symbolic-ref -q HEAD >/dev/null; then
   git config --local core.hooksPath .proof-fixture-hooks &&
   git config --local --get core.hooksPath && git rev-parse --absolute-git-dir
@@ -326,7 +332,7 @@ test("必修 3：未发布的归档串入其他步骤或结论时，不能写入
 
 test("本轮必修：总结果声明串项，不能用 A 的已证明证据给 B 补登记或复用", async t => {
   const testName = "另一个目标", testLabel = JSON.stringify(testName);
-  const f = project(t,{caseSource:cases+`\ntest(${testLabel},t=>{
+  const f = project(t,{caseSource:caseProgram+`\ntest(${testLabel},t=>{
   const actual=1,expected=1;
   t.diagnostic('observation:'+JSON.stringify({actual,expected})); assert.equal(actual,expected,${testLabel});
 });`});
@@ -403,3 +409,4 @@ test("证明只接受执行号；未交付拒绝，未声明不建证明目录�
   const raw = getJson(f.card); raw.tasks[0].proofs[0].before = "refs/heads/not-present"; write(f.card,JSON.stringify(raw));
   await assert.rejects(f.cli(["启动",f.card]),/Needed a single revision/); assert.deepEqual(readdirSync(f.root).filter(id=>id!=="start.lock"),[task.executionId]);
 });
+}

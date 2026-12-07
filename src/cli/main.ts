@@ -2,18 +2,9 @@ import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { APP_ROOT, entrypoint, wake } from "../infra/paths.ts";
 import { errorText, readText } from "../infra/files.ts";
-import { allTasks, locate, locked, taskOf, hasLedger, LoopError, Ledger, type Step } from "../core/store.ts";
+import { allTasks, locate, locked, taskOf, hasLedger, legacyStatus, LoopError, type Step } from "../core/store.ts";
 import { InputError } from "../core/card.ts";
-import { online, pendingStarts, state } from "../core/state.ts";
-import { publicStatus, publish } from "../core/view.ts";
-import { stopControl } from "../core/control.ts";
-import { leadAction } from "../core/lead.ts";
-import { signalProcess } from "../infra/exec.ts";
-import { startCards } from "./start.ts";
-import { worker } from "./worker.ts";
-import { tick } from "./tick.ts";
-import { prove } from "../steps/proof.ts";
-import { comparison, timer } from "./inspect.ts";
+
 const help=()=>readText(join(APP_ROOT,"README.md")).split(/^## 命令\s*$/m)[1].split(/^## /m)[0].trim();
 const tools:Record<string,Step>={准备:"准备",开窗口:"开窗口",复测:"复测",评审:"评审",合入:"合入",部署:"部署",推送:"推送",释放:"释放",陪跑:"陪跑",退回:"退回"};
 function options(args:string[]) {
@@ -51,50 +42,50 @@ function matching(target?:string) {
   const full=existsSync(target) ? realpathSync(target) : resolve(target);
   return allTasks().filter(d=>{const t=taskOf(d);return t.executionId===target || d===full || t.card===full;});
 }
-function select(target?:string,task?:string,newOnly=true) {
-  const dirs=matching(target).filter(d=>!task || taskOf(d).name===task).sort((a,b)=>taskOf(b).createdAt.localeCompare(taskOf(a).createdAt));
+async function select(target?:string,task?:string,newOnly=true) {
+  const dirs=matching(target).filter(d=>(!task || taskOf(d).name===task) && (!newOnly || hasLedger(d) && taskOf(d).config?.lead))
+    .sort((a,b)=>taskOf(b).createdAt.localeCompare(taskOf(a).createdAt));
+  if (dirs.length===1) return dirs[0]; // 唯一候选无需再算一次证据来选活动卡。
+  const {publicStatus}=await import("../core/view.ts");
   const active=dirs.filter(d=>["working","input_required","failed"].includes(publicStatus(d).state));
   if (active.length>1) throw new InputError("此卡有多个活动执行，请明确指定执行编号");
-  const dir=active[0] || dirs[0]; if (!dir || newOnly && !hasLedger(dir)) throw new InputError("没有可推进的新版执行；旧执行只读查询"); return dir;
+  const dir=active[0] || dirs[0]; if (!dir) throw new InputError("没有可推进的新版执行；旧执行只读查询"); return dir;
 }
 export async function main(args=process.argv.slice(2)):Promise<unknown> {
   if ([undefined,"帮助","help","--help","-h"].includes(args[0])) return help();
   const role=process.env.LOOP_ROLE;
-  if (args[0]==="组长" && (!role || role==="组长")) {
-    const [,action,flag,raw]=args, dir=locate(process.cwd());
-    if (!dir || !hasLedger(dir)) throw new InputError("叫醒已结束");
-    if (args.length!==4 || flag!=="--json") throw new InputError("用法：组长 <动作> --json <参数>");
-    let params:unknown; try {params=JSON.parse(raw);} catch {throw new InputError("组长参数不是合法 JSON");}
-    const result=leadAction(dir,Number(process.env.LOOP_LEAD_WAKE),action,params);
-    if (!result.accepted) throw new LoopError("组长拒绝",result.message,result);
-    return result;
-  }
+  if (args[0]==="组长" && (!role || role==="组长")) return (await import("./lead-command.ts")).leadCommand(args);
   if (role==="组长") throw new InputError("组长只可调用组长动作");
   if (role && !["查询","交付","提问"].includes(args[0])) throw new InputError("开发窗口只可提问、交付、查询");
-  if (args[0]==="_worker") return worker(args[1],{step:args[3] as Step},Number(args[2]));
+  if (args[0]==="_worker") return (await import("./worker.ts")).worker(args[1],{step:args[3] as Step},Number(args[2]));
   const o=options([...args]), {command,files,words,target}=o;
-  if (command==="启动" || command==="开工") return startCards(files,o.edges,words || "",o.values["--派单编号"],o.values["--指令编号"],o.values["--if-start"]);
+  if (command==="启动" || command==="开工") return (await import("./start.ts")).startCards(files,o.edges,words || "",o.values["--派单编号"],o.values["--指令编号"],o.values["--if-start"]);
   if (files.length>(["对比","加轮"].includes(command)?2:1) || o.all && target) throw new InputError("参数过多或 --all 与执行编号同时指定");
-  if (command==="查询") return {complete:true,executions:(o.all ? allTasks() : matching(target)).map(publicStatus)};
-  if (command==="tick") return tick(target ? select(target,undefined,false) : o.all ? undefined : locate(process.cwd()));
-  if (command==="安装定时" || command==="卸载定时") return timer(command==="安装定时");
-  if (command==="交付") {if(target)throw new InputError("请在登记的工作区交付");return worker(select(),{step:"收货",note:o.note,images:o.images});}
+  if (command==="查询") {
+    const dirs=o.all ? allTasks() : matching(target);
+    // 旧投影只读文件，不为协调工具的每次旧账本查询加载调度和检查链。
+    const read=dirs.some(hasLedger) ? (await import("../core/view.ts")).publicStatus : legacyStatus;
+    return {complete:true,executions:dirs.map(d=>read(d,o.all,o.flags.has("--brief")))};
+  }
+  if (command==="tick") return (await import("./tick.ts")).tick(target ? await select(target,undefined,false) : o.all ? undefined : locate(process.cwd()));
+  if (command==="安装定时" || command==="卸载定时") return (await import("./inspect.ts")).timer(command==="安装定时");
+  if (command==="交付") {if(target)throw new InputError("请在登记的工作区交付");return (await import("./worker.ts")).worker(await select(),{step:"收货",note:o.note,images:o.images});}
   const guard=o.values["--if-stop"], guarded=guard!==undefined;
   const refuse=(refused:"scene_changed"|"action_not_allowed"|"invalid_input",message:string):never=>{
     throw new LoopError("停顿条件拒收",message,{executionId:target ?? null,guard,accepted:false,refused});
   };
   const unguardedTarget=command==="提问" ? undefined : target;
-  const dir=guarded ? allTasks().find(d=>hasLedger(d) && taskOf(d).executionId===target) : select(unguardedTarget,o.values["--task"]);
+  const dir=guarded ? allTasks().find(d=>hasLedger(d) && taskOf(d).executionId===target && taskOf(d).config?.lead) : await select(unguardedTarget,o.values["--task"]);
   if (!dir) return refuse("scene_changed","条件指向的执行不存在或不支持停顿核对");
   if (command==="证明") {
     if (target!==taskOf(dir).executionId)throw new InputError("证明须指定执行编号");
-    const result=await prove(taskOf(dir));
-    locked(dir,publish);
+    const result=await (await import("../steps/proof.ts")).prove(taskOf(dir));
+    locked(dir,(await import("../core/view.ts")).publish);
     return result;
   }
-  if (command==="对比") return comparison(dir,files[1] && select(files[1]));
+  if (command==="对比") return (await import("./inspect.ts")).comparison(dir,files[1] && await select(files[1]));
   if (Object.hasOwn(tools,command)) {
-    const result=await worker(dir,{step:tools[command],target:o.values["--commit"]},undefined,o.flags.has("--接受未验证") ? words ?? "合入 --接受未验证" : undefined);
+    const {worker}=await import("./worker.ts"), result=await worker(dir,{step:tools[command],target:o.values["--commit"]},undefined,o.flags.has("--接受未验证") ? words ?? "合入 --接受未验证" : undefined);
     if (command==="合入" && o.flags.has("--推送")) return {...result,push:await worker(dir,{step:"推送"})}; return result;
   }
   if (!["答复","续跑","加轮","停止","放弃","提问"].includes(command)) throw new InputError("未知命令："+command);
@@ -102,6 +93,9 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
     if (guarded) refuse("invalid_input","话不能为空");
     throw new InputError("话不能为空");
   }
+  const [{publish},{online,pendingDeploy,pendingStarts,state},{stopControl},{signalProcess}]=await Promise.all([
+    import("../core/view.ts"),import("../core/state.ts"),import("../core/control.ts"),import("../infra/exec.ts")
+  ]);
   const abandon=command==="放弃", result=locked(dir,l=>{
     const s=state(l), {executionId}=l.task;
     if (guarded) {
@@ -118,18 +112,20 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
       signalProcess(s.leadQueued?.owner);
       signalProcess(s.window?.owner); return publish(l);
     }
-    if (s.stop?.result==="已放弃" || s.side("释放")?.value?.released) throw new InputError("工作区已释放或放弃");
-    if (command==="提问") {l.add({type:"疑问",text:words || target});return {executionId,status:publish(l)};}
+    const repair=command==="续跑" && !guarded && target===executionId && s.wait?.wait==="环境修不好" && s.wait.step==="部署" && !s.wait.by && pendingDeploy(l);
+    if (s.stop?.result==="已放弃" || s.released && !(guarded && s.wait?.retryOf || repair)) throw new InputError("工作区已释放或放弃");
+    if (command==="提问") {l.add({type:"疑问",text:words || target});return {executionId,status:publish(l,undefined,state(l,true,s))};}
     if (command==="答复" && !s.question && !s.wait && !s.suspended && !s.rows.some(r=>r.type==="答复" && r.n>s.last))
       throw new InputError("答复只在有疑问、等本人或本人中止时接收");
     const add=command==="加轮" ? Number(files[1]) : s.wait?.wait==="轮数用完" ? 1 : 0;
     if (command==="加轮" && (!Number.isSafeInteger(add) || add<1 || s.wait?.wait!=="轮数用完")) throw new InputError("仅在轮数用完时指定正整数加轮");
     const resumeWindow=s.wait?.wait==="环境修不好" && s.wait.step==="开窗口" && s.settled?.ending==="error";
-    const talk=resumeWindow || s.wait?.wait!=="环境修不好" && !!words || s.wait?.wait==="开发推不动" || s.wait?.wait==="需求疑问" || s.suspended;
+    const talk=!!words || resumeWindow || s.wait?.wait==="开发推不动" || s.wait?.wait==="需求疑问" || s.suspended;
     const intent={...(talk && {todo:words ? "本人答复："+words : "继续按当前待办；有疑问先提问。"}),...(resumeWindow && {step:"开窗口" as const})};
-    const round=add ? {type:"加轮",level:s.wait?.level,count:add,text:words || `${command} ${add}`} : undefined;
-    const reply=words ? {type:"答复",text:words,...intent} : undefined;
-    const resume={type:"续跑",text:words || "续跑",...(!words && intent)};
+    const resumeWait=s.wait?.type==="等本人" && s.wait.by ? s.wait.n : undefined;
+    const round=add ? {type:"加轮",level:s.wait?.level,count:add,text:words || `${command} ${add}`,...(!words && {resumeWait})} : undefined;
+    const reply=words ? {type:"答复",text:words,...intent,resumeWait} : undefined;
+    const resume={type:"续跑",text:words || "续跑",...(!words && {...intent,resumeWait})};
     if (guarded) {
       // 原话、轮数、解除停止及消费条件共用一个 LF 提交帧；保留答复类型供窗口和评审读取。
       l.add({...(reply ?? round ?? resume),level:round?.level,count:round?.count,
@@ -139,9 +135,9 @@ export async function main(args=process.argv.slice(2)):Promise<unknown> {
       if (reply) l.add(reply);
       if (!round && !reply || command==="续跑" && s.stop) l.add(resume);
     }
-    return {executionId,reused:false,running:s.windowLive,status:publish(l),...(guarded && {guard,accepted:true})};
+    return {executionId,reused:false,running:s.windowLive,status:publish(l,undefined,state(l,true,s)),...(guarded && {guard,accepted:true})};
   });
-  wake(dir); if(abandon) await worker(dir,{step:"放弃"}).catch(()=>{}); return result;
+  wake(dir); if(abandon) await (await import("./worker.ts")).worker(dir,{step:"放弃"}).catch(()=>{}); return result;
 }
 if (process.argv[1] && resolve(process.argv[1])===entrypoint) main().then(r=>{
   if (r!==undefined) console.log(typeof r==="string" ? r : JSON.stringify(r,null,process.argv.includes("--json")?0:2));

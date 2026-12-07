@@ -39,13 +39,9 @@ export interface LeadConfig {
   model:string; thinking:string; cmd:string; timeoutMin:number; maxWakes:number; maxMinutes:number;
   extraRounds:Record<RoundLevel,number>; retryDelaysMin:number[]; giveUpHours:number;
 }
-const leadDefaults:LeadConfig = {
-  model:"openai-codex/gpt-6.2-sol", thinking:"xhigh", cmd:"", timeoutMin:15, maxWakes:30, maxMinutes:120,
-  extraRounds:{复测:3,评审:4,部署:2}, retryDelaysMin:[1,5,15,60], giveUpHours:12
-};
 export interface Config {
-  developerModel:string; developerThinking:string; reviewerModel:string; reviewerThinking:string; triageModel:string; triageThinking:string;
-  retry:{times:number; delaysMin:number[]}; cardRetryBudget:number; maxParallelCards:number; newSessionAtContext:number; tickIntervalSec:number;
+  developerModel:string; developerThinking:string; reviewerModel:string; reviewerThinking:string;
+  maxParallelCards:number; newSessionAtContext:number; tickIntervalSec:number;
   notifyAutoSummary:boolean; limits:Limits; reviewerCmd:string; localFiles:string[]; setup:string; proofTestDirs?:string[];
   windowStartupSec:number; inboxIntervalMs:number; snapshotTimeoutMin:number; pushTimeoutSec:number; pushVerifyTimeoutSec:number;
   deploy?:DeployConfig; snapshot?:string; knowledge:KnowledgeConfig; lead?:LeadConfig;
@@ -54,14 +50,13 @@ export const safeRelative = (path: unknown): path is string => typeof path === "
   !path.split(/[\\/]/).some(p => p === ".." || p === ".git") && !/[\0\r\n]/.test(path);
 export const pathPatterns = (v: unknown): v is string[] => Array.isArray(v) && v.every(p => safeRelative(p) && p !== ".");
 export const inside = (root: string, file: string) => { const r = relative(root, file); return r !== ".." && !r.startsWith("../") && !isAbsolute(r); };
-function mergeLead(base:LeadConfig|undefined, override:unknown):LeadConfig|undefined {
-  if (base===undefined && override===undefined) return;
-  if (override!==undefined && (!isObject(override) || Object.keys(override as object).some(k=>!Object.hasOwn(leadDefaults,k))))
+function mergeLead(base:LeadConfig, override:unknown):LeadConfig {
+  if (override!==undefined && (!isObject(override) || Object.keys(override as object).some(k=>!Object.hasOwn(base,k))))
     throw new Error("lead 须为对象且只含已知配置键");
   const raw=override as Partial<LeadConfig>|undefined, extra=raw?.extraRounds;
-  if (extra!==undefined && (!isObject(extra) || Object.keys(extra).some(k=>!Object.hasOwn(leadDefaults.extraRounds,k))))
+  if (extra!==undefined && (!isObject(extra) || Object.keys(extra).some(k=>!Object.hasOwn(base.extraRounds,k))))
     throw new Error("lead.extraRounds 仅接收复测、评审和部署额度");
-  const cfg={...leadDefaults,...base,...raw,extraRounds:{...leadDefaults.extraRounds,...base?.extraRounds,...extra}};
+  const cfg={...base,...raw,extraRounds:{...base.extraRounds,...extra}};
   for (const k of ["model","thinking"] as const)
     if (typeof cfg[k]!=="string" || !cfg[k].trim() || /[\0\r\n]/.test(cfg[k])) throw new Error(`lead.${k} 须为非空单行字符串`);
   if (cfg.cmd!=="" && !safeRelative(cfg.cmd)) throw new Error("lead.cmd 须为仓库相对可执行文件路径");
@@ -93,16 +88,15 @@ export function loadConfig(repo: string, proofs = false, limits?: Partial<Limits
   const raw = projectConfig(source) ?? {}, base = defaults(); if (!isObject(raw)) throw new Error(".autoreview.json 须为对象");
   const cfg = {...base,...Object.fromEntries(Object.entries(raw).filter(([k])=>Object.hasOwn(base,k))),proofTestDirs:proofs ? raw.proofTestDirs : undefined};
   cfg.knowledge = mergeKnowledge(base.knowledge,raw.knowledge);
-  const lead = mergeLead(base.lead,raw.lead); if (lead) cfg.lead=lead;
-  cfg.retry = {...base.retry,...raw.retry}; const integer = (n: number, min: number) => Number.isSafeInteger(n) && n >= min;
-  for (const key of ["developerModel","developerThinking","reviewerModel","reviewerThinking","triageModel","triageThinking","reviewerCmd","setup"] as const)
+  cfg.lead = mergeLead(base.lead!,raw.lead);
+  const integer = (n: number, min: number) => Number.isSafeInteger(n) && n >= min;
+  for (const key of ["developerModel","developerThinking","reviewerModel","reviewerThinking","reviewerCmd","setup"] as const)
     if (typeof cfg[key] !== "string" || cfg[key].includes("\0")) throw new Error(key+" 须为字符串");
   for (const key of ["maxParallelCards","tickIntervalSec","windowStartupSec","inboxIntervalMs",
     "snapshotTimeoutMin","pushTimeoutSec","pushVerifyTimeoutSec"] as const)
     if (!integer(cfg[key],1)) throw new Error(key+" 须为正整数");
-  if (!integer(cfg.retry.times,0) || !integer(cfg.cardRetryBudget,0) || !Array.isArray(cfg.retry.delaysMin) || cfg.retry.delaysMin.length < cfg.retry.times ||
-      !cfg.retry.delaysMin.every(n=>Number.isFinite(n) && n>=0) || !(cfg.newSessionAtContext>0 && cfg.newSessionAtContext<=1) ||
-      typeof cfg.notifyAutoSummary!=="boolean") throw new Error("重试、上下文或通知配置不合法");
+  if (!(cfg.newSessionAtContext>0 && cfg.newSessionAtContext<=1) || typeof cfg.notifyAutoSummary!=="boolean")
+    throw new Error("上下文或通知配置不合法");
   if (!pathPatterns(cfg.localFiles) || cfg.proofTestDirs !== undefined && !pathPatterns(cfg.proofTestDirs) || cfg.reviewerCmd && !safeRelative(cfg.reviewerCmd))
     throw new Error("localFiles/proofTestDirs/reviewerCmd 须为仓库相对路径");
   cfg.limits = {...base.limits};

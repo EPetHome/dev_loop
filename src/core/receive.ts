@@ -3,7 +3,7 @@ import { basename, extname, join } from "node:path";
 import { inScope, InputError } from "./card.ts";
 import { baseOf, inputs } from "./inputs.ts";
 import { digest, maybe, span } from "../infra/files.ts";
-import { head, git, gitText, tree, changes, changedSince, releaseChanges, worktreeOf } from "../infra/git.ts";
+import { head, gitText, tree, changedSince, checkoutChanges, worktreeOf } from "../infra/git.ts";
 import type { Entry, Ledger, Receipt, Task } from "./store.ts";
 export function onBranch(t:Task) {
   if (realpathSync(t.worktree)!==t.worktree || worktreeOf(t.repo,t.branch)!==t.worktree) throw new InputError("不在登记的任务工作区："+t.worktree);
@@ -11,10 +11,10 @@ export function onBranch(t:Task) {
 const workHash=(cwd:string,p:string)=>maybe(()=>lstatSync(join(cwd,p)).isFile() && digest(readFileSync(join(cwd,p))));
 export function candidate(l:Ledger) {
   const t=l.task, cwd=t.worktree; onBranch(t); const sha=head(cwd), prepared=l.last("准备好")?.baseFiles || {};
-  const staged=new Set(git(cwd,["diff","--cached","--name-only","--no-renames","-z"]).split("\0").filter(Boolean));
-  const dirty=releaseChanges(cwd).filter(p=>staged.has(p) || !Object.hasOwn(prepared,p) || workHash(cwd,p)!==prepared[p]).sort();
-  const key=digest(JSON.stringify([sha,git(cwd,["diff","--binary","--no-ext-diff","--no-textconv","HEAD","--"]),dirty.map(p=>[p,workHash(cwd,p)])]));
-  return {sha,dirty,key,changed:dirty.length>0 || sha!==(l.delivery?.commit || t.baseCommit),stagedLocal:[...staged].filter(p=>Object.hasOwn(prepared,p))};
+  const status=checkoutChanges(cwd), staged=new Set(status.staged);
+  const dirty=status.dirty.filter(p=>staged.has(p) || !Object.hasOwn(prepared,p) || workHash(cwd,p)!==prepared[p]).sort();
+  return {sha,dirty,unstaged:status.unstaged.filter(p=>dirty.includes(p)),
+    changed:dirty.length>0 || sha!==(l.delivery?.commit || t.baseCommit),stagedLocal:[...staged].filter(p=>Object.hasOwn(prepared,p))};
 }
 export function receive(l:Ledger,start:Entry) {
   const t=l.task,c=candidate(l),base=baseOf(l,c.sha),cwd=t.worktree,
@@ -38,9 +38,11 @@ export function receive(l:Ledger,start:Entry) {
     copyFileSync(p,path);
     return path;
   });
-  const unstaged=changes(cwd,true).filter(p=>c.dirty.includes(p)); if (unstaged.length) gitText(cwd,["add","-A","--",...unstaged]);
-  if (tree(cwd)!==gitText(cwd,["write-tree"])) gitText(cwd,["commit","-m","dev-loop: "+t.name]);
-  const commit=head(cwd), pinned=tree(cwd);
+  if (c.unstaged.length) gitText(cwd,["add","-A","--",...c.unstaged]);
+  const original=tree(cwd), staged=gitText(cwd,["write-tree"]);
+  if (original!==staged) gitText(cwd,["commit","-m","dev-loop: "+t.name]);
+  // 同一次 Git 查询取实际 HEAD 和树（提交钩子可能改变暂存内容）。
+  const [commit,pinned]=gitText(cwd,["rev-parse","HEAD","HEAD^{tree}"]).split("\n");
   if (previous?.commit===commit && JSON.stringify(saved.map(p=>digest(readFileSync(p))))===JSON.stringify(previous.images.map(p=>digest(readFileSync(p)))))
     return confirm(commit,pinned);
   if ((!c.changed && !previous || previous?.tree===pinned && previous.commit!==commit) && base===baseOf(l,previous?.commit || c.sha))
