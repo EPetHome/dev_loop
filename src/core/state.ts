@@ -95,16 +95,20 @@ export function state(l:Ledger, evaluate=true, snapshot?:{b:ReturnType<typeof bi
   });
   const wait=waitRow?.type==="疑问" ? {...waitRow,wait:"需求疑问" as const} : waitRow;
   const deliveries=rows.filter(r=>r.type==="送达"), sent=deliveries.filter(r=>r.ref===window?.n), sentIds=new Set(sent.flatMap(r=>r.sent || []));
-  // 收货不能吞掉仍未进窗或尚未处理的答复；只认送达后同一窗口的正常停下。
-  const answerHandled=(id:number)=>deliveries.some(d=>d.sent?.includes(id) && rows.some(r=>
-    r.n>d.n && r.type==="窗口" && r.ref===d.ref && r.status==="闲" && r.ending==="stop"));
   const voided=new Set(rows.filter(r=>r.type==="发回作废").map(r=>r.ref));
   // 已完成检查后的答复，原窗口正常处理完就不要求再交付；合入或释放后仅送原话，不开开发轮。
   const asNotice=(r:Entry)=>r.notice || t.config.lead && (merged || released) && r.type==="答复";
-  const receiptDue=(r:Entry)=>r.n>lastReceipt && !(t.config.lead && (complete && r.n>complete.n ||
+  const receiptDue=(r:Entry)=>r.n>lastReceipt && !(r.type==="答复" && t.config.lead && (complete && r.n>complete.n ||
     r.resumeWait && rows.some(e=>e.n===r.resumeWait && e.sha===sha && e.retryOf)));
+  const speechHandled=(r:Entry)=>{
+    if (receiptDue(r)) return false;
+    // 组长发话后若保留原提交，只认窗口正常停下后的复用收货；新交付仍可在开发轮中登记。
+    const before=r.type==="组长发话" && r.n>last ? lastReceipt : Infinity;
+    return deliveries.some(d=>d.sent?.includes(r.n) && rows.some(e=>
+      e.n>d.n && e.n<before && e.type==="窗口" && e.ref===d.ref && e.status==="闲" && e.ending==="stop"));
+  };
   const todo=rows.filter(r=>r.todo && !asNotice(r) && !voided.has(r.n) && (!merged || r.type==="答复" && r.n>merged.n) && r.n>(accepted?.n || 0)
-    && (r.type==="答复" ? receiptDue(r) || !answerHandled(r.n) : r.n>last));
+    && (r.type==="答复" || r.type==="组长发话" ? !speechHandled(r) : r.n>last));
   const deliveredIds=new Set(deliveries.flatMap(r=>r.sent || []));
   const undelivered=[...todo.filter(r=>!sentIds.has(r.n)),...rows.filter(r=>asNotice(r) && r.todo && !deliveredIds.has(r.n))
     .map(r=>r.notice ? r : {...r,notice:true})].sort((a,b)=>a.n-b.n);
