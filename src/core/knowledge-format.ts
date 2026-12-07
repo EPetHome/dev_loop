@@ -40,7 +40,7 @@ function frontmatter(lines: string[]) {
   for (let i = 0; i < lines.length; i++) {
     if (!lines[i].trim() || lines[i].trimStart().startsWith("#")) continue;
     const m = /^([a-zA-Z]+):[ \t]*(.*)$/.exec(lines[i]);
-    if (!m || Object.hasOwn(out,m[1]) || !["id","cardTypes","globs","status","updatedAt"].includes(m[1])) throw new Error("frontmatter 字段非法或重复："+lines[i]);
+    if (!m || Object.hasOwn(out,m[1]) || !["id","kind","cardTypes","globs","status","updatedAt"].includes(m[1])) throw new Error("frontmatter 字段非法或重复："+lines[i]);
     const [,key,value] = m;
     if (key === "cardTypes" || key === "globs") {
       const entries: string[] = [];
@@ -54,6 +54,7 @@ function frontmatter(lines: string[]) {
 
 export interface KnowledgeCard {
   path: string; id: string; hash: string; cardTypes: string[]; globs: string[];
+  kind: "规矩" | "取舍";
   status: typeof activeRule | typeof trialRule | typeof retiredRule;
   updatedAt: string; trigger: string; tip: string; text: string;
 }
@@ -65,8 +66,9 @@ function sentence(text: string) {
 export function parseKnowledgeCard(text: string, path: string): KnowledgeCard {
   const lines = text.split(/\r?\n/), end = lines.indexOf("---",1);
   if (lines[0] !== "---" || end < 0) throw new Error("缺少 --- frontmatter");
-  const {id,cardTypes,globs = [],status,updatedAt} = frontmatter(lines.slice(1,end));
+  const {id,kind = "规矩",cardTypes,globs = [],status,updatedAt} = frontmatter(lines.slice(1,end));
   if (typeof id !== "string" || !ruleIdPattern.test(id)) throw new Error("frontmatter.id 须为规则 ID（字母、数字、_ . -）");
+  if (kind !== "规矩" && kind !== "取舍") throw new Error("frontmatter.kind 取值不合法，须为「规矩」或「取舍」");
   if (!Array.isArray(cardTypes) || !cardTypes.length || cardTypes.some(s => !s.trim() || /[\0\r\n]/.test(s))) throw new Error("frontmatter.cardTypes 须为非空类别数组");
   if (!pathPatterns(globs) || globs.some(s => /\\|^\s|\s$/.test(s))) throw new Error("frontmatter.globs 须为仓库相对路径通配符数组");
   if (status !== activeRule && status !== trialRule && status !== retiredRule) throw new Error("frontmatter.status 不合法");
@@ -85,7 +87,7 @@ export function parseKnowledgeCard(text: string, path: string): KnowledgeCard {
     sections.set(title,original.slice(i+1,next?.i).join("\n").replace(/<!--[\s\S]*?-->/g,"").trim());
   }
   for (const title of knowledgeSections) if (!sections.get(title)) throw new Error("缺少非空的二级标题「"+title+"」");
-  return {path,id,hash:digest(text),cardTypes:[...new Set(cardTypes)],globs:[...new Set(globs)],status,updatedAt,
+  return {path,id,kind,hash:digest(text),cardTypes:[...new Set(cardTypes)],globs:[...new Set(globs)],status,updatedAt,
     trigger:sentence(sections.get("触发场景")!),tip:sentence(sections.get("正确做法与豁免边界")!),text};
 }
 export const isCardPath = (p: string) => /^(?:rules|practice)\/.+\.md$/.test(p);

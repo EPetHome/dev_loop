@@ -405,7 +405,7 @@ test("K1 A4：Pi tool_result 按会话文件去重，断线复用不再推，换
   }
 });
 
-test("K1 A6：按命中文件数、ID 硬贴；未知/缺回执不触发重排或额外返修", async t=>{
+test("K1 A6：旧规矩按命中文件数、ID 硬贴；未知/缺回执不触发重排或额外返修", async t=>{
   const answer=MUST+receiptText("必修第 1 条 ← [[Z-most]]","缺少迁移幂等规则"), unknown=MUST.replace("   触发：","   类别：①\n   触发：")+receiptText("必修第 1 条 ← [[Unknown]]");
   const f=fixture(t,{reviewer:`case "$1" in 1) printf %s ${sq(answer)};; 2) printf %s ${sq(unknown)};; *) printf %s ${sq(PASS)};; esac`});
   cardWithProfile(f,{}); writeProfile(f.repo,{});
@@ -418,7 +418,7 @@ test("K1 A6：按命中文件数、ID 硬贴；未知/缺回执不触发重排�
   const input=read(join(x.dir,"review-input-r1.md"));
   assert.deepEqual([...input.matchAll(/^### 硬贴规则 (.+)$/gm)].map(m=>m[1]),["Z-most","A-tie"]);
   assert.match(input,/B-tie \[本轮命中\]/); assert.match(input,/L0：索引-L0/); assert.match(input,/Trial \[本轮命中\]（🟡仅供参考）/);
-  assert.doesNotMatch(input,/正文-(?:B-tie|L0|Trial)/);
+  assert.doesNotMatch(input,/正文-(?:B-tie|L0|Trial)|^### 🟢 生效取舍规则$/m);
   let l=new Ledger(x.dir);
   assert.deepEqual(l.rows.filter(r=>r.channel==="review-auto").map(r=>r.value.ruleId),["Z-most","A-tie"]);
   assert.deepEqual(l.last("评审")?.value.ruleReceipt,{raw:receiptText("必修第 1 条 ← [[Z-most]]","缺少迁移幂等规则"),citations:[{item:1,ruleId:"Z-most"}],gap:"缺少迁移幂等规则",anomalies:[]});

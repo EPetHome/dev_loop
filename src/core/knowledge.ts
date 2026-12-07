@@ -168,8 +168,10 @@ export function knowledgeFor(t: Task) {
     checkedLayer(join(t.dir,"knowledge/project"),t.projectKnowledgeHash,true)];
   const chosen = new Map<string,{card:KnowledgeCard; layer:Layer}>();
   for (const layer of layers) for (const card of layer.cards.sort((a,b)=>byId(a.path,b.path))) chosen.set(card.id,{card,layer});
-  const types = [...(t.profile ? [t.profile] : []),...(t.profileDefinition?.knowledge || [])];
-  const cards = [...chosen.values()].filter(({card})=>card.status!==retiredRule && belongsTo(card,types))
+  const profiles = t.profile ? [t.profile] : [];
+  const types = [...profiles,...(t.profileDefinition?.knowledge || [])];
+  // 降档的适用范围按卡类名或「通用」声明，规矩仍沿用 Profile 的知识标签。
+  const cards = [...chosen.values()].filter(({card})=>card.status!==retiredRule && belongsTo(card,card.kind==="取舍" ? profiles : types))
     .map(({card,layer}) => ({...card,file:join(layer.root,card.path),layer})).sort((a,b)=>byId(a.id,b.id));
   return {layers,cards,projectIndex:layers[1].hasIndex};
 }
@@ -202,8 +204,19 @@ export function knowledgeIndex(knowledge: Knowledge, hits = new Set<string>(), p
 }
 export function reviewKnowledge(knowledge: Knowledge, diffPaths: string[], max: number) {
   const files = [...new Set(diffPaths)];
-  const matches = knowledge.cards.map(card=>({card,count:files.filter(p=>hitsPath(card,p)).length})).filter(m=>m.count);
+  // 待验证取舍和其他试行卡一样，只在 L0 标注路径相关性。
+  const matches = knowledge.cards.filter(card=>card.kind==="规矩" || card.status===trialRule)
+    .map(card=>({card,count:files.filter(p=>hitsPath(card,p)).length})).filter(m=>m.count);
   const chosen = matches.filter(({card})=>card.status===activeRule && card.path.startsWith("rules/"))
     .sort((a,b)=>b.count-a.count || byId(a.card.id,b.card.id)).slice(0,max).map(m=>m.card);
-  return {chosen,index:knowledgeIndex(knowledge,new Set(matches.map(m=>m.card.id)),new Set(chosen.map(c=>c.id)))};
+  const index = knowledgeIndex(knowledge,new Set(matches.map(m=>m.card.id)),new Set(chosen.map(c=>c.id)));
+  // 取舍与 L0 并列成节；chosen 仍只表示计入配额的规矩。
+  const tradeoffs = knowledge.cards.filter(card=>card.kind==="取舍" && card.status===activeRule);
+  if (tradeoffs.length) index.push("", "### 🟢 生效取舍规则", ...tradeoffs.map(({id,text})=>{
+    let size = 3;
+    for (const run of text.matchAll(/`{3,}/g)) size = Math.max(size,run[0].length+1);
+    const fence = "`".repeat(size);
+    return `\n#### ${id}\n\n${fence}markdown\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
+  }));
+  return {chosen,index};
 }
