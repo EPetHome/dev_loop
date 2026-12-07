@@ -8,6 +8,7 @@ import { fixture, write, writeFixtureScript, deliverAndSettle, PASS, sq, ROOT, N
 import { knowledgePath, writeIndex, writeProfile, writeRule, ruleText, receiptText } from "./knowledge-fixtures.ts";
 import { digest } from "../src/infra/files.ts";
 import { reviewKnowledgeMaterial } from "../src/core/review-call.ts";
+import { parseReview } from "../src/core/review-parse.ts";
 import { coordinate } from "../tools/coordinate.ts";
 import { gapsPath, readGaps } from "../tools/coordination/gaps.ts";
 
@@ -45,10 +46,14 @@ function recorded(f:ReturnType<typeof fixture>, id:string, when=at, knowledgeAwa
   const task={repo:f.repo,executionId:id,...(knowledgeAware && {profile:"后端",commonKnowledgeHash:digest("common")})};
   const dir=join(f.root,id), ledger=write(join(dir,"ledger.jsonl"),JSON.stringify({type:"开工",n:1,at:when,task,...(batch && {batch:[batch]})})+"\n");
   let n=1;
-  const fact=(row:object)=>appendFileSync(ledger,JSON.stringify({n:++n,at:when,...row})+"\n");
+  const fact=<T extends object>(row:T)=>{
+    const entry={n:++n,at:when,...row};
+    appendFileSync(ledger,JSON.stringify(entry)+"\n"); return entry;
+  };
   const review=(round:number,raw:string,result="通过",ruleHashes:Record<string,string>={})=>{
     const orig=write(join(dir,`review-${"a".repeat(40)}-r${round}-a${n}.md`),raw);
     fact({type:"评审",check:{result,evidence:[orig]},value:{round,ruleHashes}});
+    return orig;
   };
   return {dir,ledger,fact,review};
 }
@@ -581,14 +586,96 @@ test("K1 A10 复审：无接入标记的旧线索表按首次收集补记，不�
   assert.equal(run(f,"开工",[],now+30*day).observeOnly,false);
 });
 
-test("K1 T3：三条必修只给第 2 条挂 R2，下一轮只归该条接受异议",t=>{
+test("K1 T3 / 同轮复核 A3：无组长复核的旧账本保留原引用、出处和统计",t=>{
   const f=fixture(t); const b=recorded(f,"receipt-three"), ruleHashes={R1:digest("R1"),R2:digest("R2"),R3:digest("R3")};
-  b.review(1,must(3)+receiptText("必修第 2 条 ← [[R2]]"),"必修",ruleHashes);
-  b.review(2,recheck("第 1 条：已修\n第 2 条：接受异议\n第 3 条：已修")+receiptText(),"通过",ruleHashes);
+  const first=b.review(1,must(3)+receiptText("必修第 2 条 ← [[R2]]"),"必修",ruleHashes);
+  const second=b.review(2,recheck("第 1 条：已修\n第 2 条：接受异议\n第 3 条：已修")+receiptText(),"通过",ruleHashes);
   const view=run(f,"rule-events");
-  assert.deepEqual(view.events.map((e:any)=>[e.event,e.ruleId,e.item,e.round,e.ruleHash]),[["cited","R2",2,1,ruleHashes.R2],["overturned","R2",2,1,ruleHashes.R2]]);
+  assert.deepEqual(view.events.map((e:any)=>[e.event,e.ruleId,e.item,e.round,e.ruleHash,e.source]),[
+    ["cited","R2",2,1,ruleHashes.R2,{file:first}],["overturned","R2",2,1,ruleHashes.R2,{file:second}]
+  ]);
+  const {cited,overturned,overturnedRatio,source}=view.stats.find((s:any)=>s.ruleId==="R2");
+  assert.deepEqual([cited,overturned,overturnedRatio,source],[1,1,1,{file:first}]);
   assert(!existsSync(gapsPath(f.repo)));
   write(gapsPath(f.repo),"| 有误 |\n"); assert.deepEqual(run(f,"rule-events").events,view.events,"观测不得依赖线索表");
+});
+
+function groupReviewed(f:ReturnType<typeof fixture>,id:string) {
+  const b=recorded(f,id);
+  let attempt=0;
+  const full=(raw:string,ruleHashes:Record<string,string>,{round=1,sha="a".repeat(40),key="inputs"}={})=>{
+    const parsed=parseReview(raw,round,new Set(Object.keys(ruleHashes)));
+    assert(parsed.ok);
+    const {mustFix:items,itemNumbers,ruleReceipt,acceptedObjections}=parsed.review;
+    const orig=write(join(b.dir,`review-${sha}-r${round}-a${++attempt}.md`),raw);
+    return b.fact({type:"评审",sha,key,check:{result:items.length ? "必修" : "通过",evidence:[orig]},
+      value:{round,items,itemNumbers,ruleReceipt,ruleHashes,acceptedObjections}});
+  };
+  // 复核只保存被复核行、撤项和剩余原编号，原规则回执不重复落账。
+  const partial=(parent:Pick<ReturnType<typeof full>,"n"|"sha"|"key"> & {value:{round:number;items:string[];itemNumbers:number[]}},
+    removed:number[],binding:Partial<{sha:string;key:string}>={})=>{
+    const {round,items,itemNumbers}=parent.value, kept=itemNumbers.filter(n=>!removed.includes(n));
+    const prefix=join(b.dir,`review-recheck-${++attempt}`);
+    const evidence=[write(prefix+".md","复核输入\n"),write(prefix+"-result.md",removed.map(n=>`第 ${n} 条：不成立 —— 原文已明确。\n`).join(""))];
+    return b.fact({type:"评审",sha:parent.sha,key:parent.key,...binding,at:new Date(now+day).toISOString(),
+      check:{result:kept.length ? "必修" : "通过",evidence},
+      value:{round,items:items.filter((_,i)=>kept.includes(itemNumbers[i])),itemNumbers:kept,recheck:{of:parent.n,removed}}});
+  };
+  return {...b,full,partial};
+}
+
+const citedItems=(view:any)=>view.events.filter((e:any)=>e.event==="cited");
+
+test("同轮复核 A1：只撤第 2 项，第 1 项保留首评的规则版本与出处",t=>{
+  const f=fixture(t), b=groupReviewed(f,"one-citation"), ruleHash=digest("R1 首评时的版本");
+  writeIndex(f.repo,"R1"); writeRule(f.repo,"R1");
+  const first=b.full(must(2)+receiptText("必修第 1 条 ← [[R1]]"),{R1:ruleHash});
+  b.fact({type:"规则推送",channel:"dev-hook",value:{ruleId:"R1",ruleHash:digest("R1 后来推送的版本"),round:1}});
+  b.partial(first,[2]);
+  const view=cliResult(f,"rule-events");
+  assert.deepEqual(citedItems(view),[{project:f.repo,repo:f.repo,executionId:"one-citation",ruleId:"R1",ruleHash,
+    round:1,item:1,event:"cited",source:{file:first.check.evidence[0]},at:first.at}]);
+  const {cited,ineffectiveBatches}=view.stats.find((s:any)=>s.ruleId==="R1");
+  assert.deepEqual([cited,ineffectiveBatches],[1,0],"复核前但首评后的推送不能反推为评审仍引用");
+});
+
+test("同轮复核 A2：同一规则只计仍成立的原编号，重复读取不改原件",t=>{
+  const f=fixture(t), b=groupReviewed(f,"shared-citation"), ruleHash=digest("R1");
+  const raw=must(2)+receiptText("必修第 1 条 ← [[R1]]；必修第 2 条 ← [[R1]]");
+  const first=b.full(raw,{R1:ruleHash}), file=first.check.evidence[0], partial=b.partial(first,[1]);
+  const originals=[b.ledger,file,...partial.check.evidence].map(path=>[path,read(path)] as const);
+  const view=run(f,"rule-events");
+  assert.deepEqual(citedItems(view).map((e:any)=>[e.ruleId,e.item,e.ruleHash,e.source]),[["R1",2,ruleHash,{file}]]);
+  const {cited,overturned}=view.stats.find((s:any)=>s.ruleId==="R1");
+  assert.deepEqual([cited,overturned],[1,0],"组长撤项不等于下一轮接受异议");
+  assert.deepEqual(run(f,"rule-events"),view);
+  for (const [path,bytes] of originals) assert.equal(read(path),bytes);
+});
+
+test("同轮连续复核追到首评，下一轮接受异议仍按原编号归因",t=>{
+  const f=fixture(t), b=groupReviewed(f,"chain"), hashes={R1:digest("R1")};
+  const first=b.full(must(3)+receiptText("必修第 1 条 ← [[R1]]；必修第 2 条 ← [[R1]]；必修第 3 条 ← [[R1]]"),hashes);
+  b.partial(b.partial(first,[1]),[3]);
+  const second=b.full(must(1)+"## 上轮必修复查\n第 2 条：接受异议\n"+receiptText(),hashes,{round:2,sha:"b".repeat(40)});
+  b.partial(second,[1]);
+  const view=run(f,"rule-events");
+  assert.deepEqual(view.events.map((e:any)=>[e.event,e.round,e.item,e.ruleHash,e.source]),[
+    ["cited",1,2,hashes.R1,{file:first.check.evidence[0]}],["overturned",1,2,hashes.R1,{file:second.check.evidence[0]}]
+  ]);
+});
+
+test("同轮完整重评和新交付以自己的回执为准，不借用旧评审",t=>{
+  const f=fixture(t), b=groupReviewed(f,"new-review");
+  const first=b.full(must(2)+receiptText("必修第 1 条 ← [[R1]]"),{R1:digest("R1 旧版")});
+  b.partial(first,[2]);
+  const fresh=b.full(must(2)+receiptText(),{R1:digest("R1 重评版")});
+  b.partial(fresh,[2]);
+  assert.deepEqual(citedItems(run(f,"rule-events")),[],"同 SHA 同轮重评没有引用，不继承首评");
+  const ruleHash=digest("R1 新交付版"), commit="b".repeat(40);
+  const other=b.full(must(2)+receiptText("必修第 2 条 ← [[R1]]"),{R1:ruleHash},{sha:commit,key:"new inputs"});
+  b.partial(other,[1]);
+  b.partial(fresh,[1],{sha:other.sha,key:other.key}); // 错指旧交付行，不覆盖新交付的有效复核。
+  assert.deepEqual(citedItems(run(f,"rule-events")).map((e:any)=>[e.item,e.ruleHash,e.source]),[[2,ruleHash,{file:other.check.evidence[0]}]]);
 });
 
 test("K1 T4：两条近期线索不开启提炼、不调模型、不改文件",t=>{

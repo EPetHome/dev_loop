@@ -8,6 +8,7 @@ import type { GateCard } from "./knowledge-gate.ts";
 import { field, sections } from "./markdown.ts";
 
 type Fact = {value:Doc;source:Ref};
+// row/source 始终指向完整评审的证据，result/citations 反映其经复核后仍成立的结论。
 type Review = {round:number;row:Fact;source:Ref;result:string;raw:string;hashes:Doc;accepted:Set<number>;receipt:ReturnType<typeof parseRuleReceipt>};
 export type Book = {id:string;repo:string;batch:string;at:string;types:string[];rows:Fact[];reviews:Review[];complete:boolean;knowledgeAware:boolean};
 export type RuleEvent = {event:"injected"|"cited"|"overturned"|"penetrated";ruleId:string;ruleHash:string|null;
@@ -45,12 +46,31 @@ export function readBooks(repos: readonly string[], tasks: string, warnings: Not
       last=n;
       return [{value,source:ref(file,i+1)}];
     });
-    const reviews=new Map<number,Review>();
+    const reviews=new Map<number,Review>(), bySequence=new Map<number,Review>();
+    const remember=(n:number,review:Review)=>{
+      bySequence.set(n,review);
+      reviews.set(review.round,review);
+    };
     for (const row of rows) {
       const v=row.value, result=resultOf(v);
       if (v.type!=="评审" || v.kind || !["通过","必修"].includes(result)) continue;
+      const persisted=object(v.value), n=Number(v.n);
+      if (Object.hasOwn(persisted,"recheck")) {
+        // 轮号只用于选择本轮最后结论；复核按账本序号追溯，不借用同轮其他评审。
+        const of=object(persisted.recheck).of, parent=typeof of==="number" ? bySequence.get(of) : undefined;
+        const retained=persisted.itemNumbers;
+        if (!parent || v.sha!==parent.row.value.sha || v.key!==parent.row.value.key ||
+            (persisted.round!==undefined && Number(persisted.round)!==parent.round) || !Array.isArray(retained)) {
+          read.warn(file,"复核没有可采用的原评审或剩余编号",row.source.line);
+          continue;
+        }
+        const {receipt}=parent, citations=receipt.citations.filter(c=>retained.includes(c.item));
+        // 不把完整原文（含已撤项）当作复核后的必修正文分析。
+        remember(n,{...parent,result,raw:"",receipt:{...receipt,citations}});
+        continue;
+      }
       const evidence=strings(object(v.check).evidence).findLast(p=>reviewName.test(basename(p)));
-      const persisted=object(v.value), round=Number(persisted.round ?? (evidence && reviewName.exec(basename(evidence))?.[1]));
+      const round=Number(persisted.round ?? (evidence && reviewName.exec(basename(evidence))?.[1]));
       if (!Number.isSafeInteger(round) || round<1) continue;
       const path=evidence && read.get(file,()=>join(dir,basename(evidence))===evidence ? evidence : undefined);
       const original=path ? read.text(path) : undefined, hashes=object(persisted.ruleHashes);
@@ -61,7 +81,7 @@ export function readBooks(repos: readonly string[], tasks: string, warnings: Not
         citations:stored.citations.map(object).flatMap(c=>Number.isSafeInteger(c.item) && typeof c.ruleId==="string" ? [{item:Number(c.item),ruleId:c.ruleId}] : [])
       } : parseRuleReceipt(raw,Object.hasOwn(persisted,"ruleHashes") ? new Set(Object.keys(hashes)) : undefined);
       const accepted = Array.isArray(persisted.acceptedObjections) ? new Set(persisted.acceptedObjections.filter(Number.isSafeInteger) as number[]) : acceptedObjections(raw);
-      reviews.set(round,{round,row,source:path && original!==undefined ? ref(path) : row.source,result,raw,hashes,receipt,accepted});
+      remember(n,{round,row,source:path && original!==undefined ? ref(path) : row.source,result,raw,hashes,receipt,accepted});
     }
     books.push({id:e.name,repo,batch:strings(open.batch)[0] || e.name,at:str(open.at) || str(task.createdAt),
       types:[str(task.profile),...strings(object(task.profileDefinition).knowledge)].filter(Boolean),rows,reviews:[...reviews.values()].sort((a,b)=>a.round-b.round),
@@ -94,9 +114,9 @@ export function ruleEvents(project: string, books: Book[], bugs: Bug[], knownRul
     events.push(...pushes);
     for (const review of book.reviews.filter(r=>r.result==="必修")) {
       const {round}=review, next=book.reviews.find(r=>r.round===round+1 && Number(r.row.value.n)>Number(review.row.value.n));
-      const retained=object(review.row.value.value).itemNumbers;
+      const originalItems=object(review.row.value.value).itemNumbers;
       for (const {item,ruleId} of review.receipt.citations) {
-        if (Array.isArray(retained) && !retained.includes(item)) continue;
+        if (Array.isArray(originalItems) && !originalItems.includes(item)) continue;
         ids.add(ruleId);
         const ruleHash=version(review.hashes[ruleId]) ?? pushes.findLast(p=>p.ruleId===ruleId && p.round===round && (p.source.line ?? 0) < (review.row.source.line ?? 0))?.ruleHash ?? null;
         const data={...common,ruleId,ruleHash,round,item};
