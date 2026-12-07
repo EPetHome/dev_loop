@@ -12,11 +12,11 @@ type Batch = ReturnType<Fixture["batch"]>;
 const minute = 60_000;
 
 // 不生成 task/status/checks 投影，确保新读数真的来自账本。
-function ledger(f: Fixture, batch: Batch, id: string, started: number, options: {profile?: string; repo?: string; batchIds?: string[]} = {}) {
+function ledger(f: Fixture, batch: Batch, id: string, started: number, options: {profile?: string; repo?: string; batchIds?: string[]; deps?: string[]} = {}) {
   const dir = join(f.tasks,id), file = join(dir,"ledger.jsonl");
   const task = {executionId:id,repo:options.repo ?? f.repo,card:batch.card,createdAt:at(started),profile:options.profile,
     profileDefinition:{knowledge:["也不是 profile"]}};
-  write(file,JSON.stringify({type:"开工",n:1,at:at(started),task,batch:options.batchIds ?? [id]})+"\n");
+  write(file,JSON.stringify({type:"开工",n:1,at:at(started),task,batch:options.batchIds ?? [id],deps:options.deps})+"\n");
   let n=1;
   const fact = (row: Record<string,unknown>, offset: number) => {
     const next = {...row,n:++n,at:at(started+offset)};
@@ -109,6 +109,30 @@ test("A5：一轮后停止或放弃也提醒，续跑和 30 天外的旧停止�
   assert.deepEqual(f.run("开工").roundIssueChecks?.map(r=>[r.id,r.reviewRounds,r.outcome,r.issue]),[
     [abandoned.id,1,"已放弃",null],[stop.id,1,"已停止",null]
   ]);
+});
+
+test("A5 回归：前置停止或放弃沿依赖传播，续跑解除；开工、月报和缺单提醒一致",t=>{
+  const f = fixture(t), started = now-days(1), batchIds = ["exec-a","exec-b","exec-c"];
+  const a = ledger(f,f.batch("前置"),batchIds[0],started,{batchIds});
+  const b = ledger(f,f.batch("后置"),batchIds[1],started,{batchIds,deps:[a.id]});
+  ledger(f,f.batch("间接依赖"),batchIds[2],started,{batchIds,deps:[b.id]});
+  const checkOutcomes = (want: string[])=>{
+    const opening = f.run("开工"), m = f.run("月报").month?.snapshot;
+    assert.deepEqual(opening.previous?.executions.map(e=>[e.execution,"rounds" in e && e.rounds.outcome]),batchIds.map((id,i)=>[id,want[i]]));
+    assert.deepEqual(m?.executions.map(e=>[e.id,e.rounds.outcome]),batchIds.map((id,i)=>[id,want[i]]));
+    assert.deepEqual(opening.roundIssueChecks?.map(e=>[e.id,e.outcome,e.reviewRounds,e.issue,!!e.reminder]),
+      batchIds.flatMap((id,i)=>want[i]==="进行中" ? [] : [[id,want[i],"无记录",null,true]]));
+  };
+  const stop = a.fact({type:"停",result:"已停止"},minute);
+  b.fact({type:"续跑"},2*minute); // 后置自己续跑不能解除前置的停止。
+  checkOutcomes(["已停止","已停止","已停止"]);
+  a.fact({type:"答复",resumeStop:stop},3*minute);
+  checkOutcomes(["进行中","进行中","进行中"]);
+  a.fact({type:"停",result:"已停止"},4*minute);
+  a.fact({type:"续跑"},5*minute);
+  checkOutcomes(["进行中","进行中","进行中"]);
+  a.fact({type:"停",result:"已放弃"},6*minute);
+  checkOutcomes(["已放弃","已停止","已停止"]);
 });
 
 test("A6：月报按 profile 汇总两张后端卡平均 2 轮，并列出当月新生效规则",t=>{

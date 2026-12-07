@@ -57,17 +57,38 @@ function retests(rows: Doc[]): Pick<Rounds,"retestCount"|"retestDurationMs"> {
   return {retestCount:retestCount || noRecord,retestDurationMs:retestCount && timed===retestCount ? total : noRecord};
 }
 
-function fromBook(book: Book): Pick<RoundExecution,"rounds"|"followUpAt"> {
+function ownStop({rows}: Book) {
+  const i = rows.findLastIndex(({value:r})=>r.type==="停");
+  const stop = rows[i]?.value;
+  if (stop?.result==="已放弃" || stop?.result==="已停止" && !rows.slice(i+1).some(({value:r})=>r.type==="续跑" || r.resumeStop===stop.n)) return stop;
+}
+
+type Stop = {outcome: "已停止" | "已放弃"; at?: number};
+function stopLookup(books: Book[]) {
+  const index = new Map(books.map(book=>[book.id,{stop:ownStop(book),deps:strings(book.rows[0]?.value.deps)}]));
+  // 同核心：先取本执行未解除的停止，再按开工依赖顺序查上游。只查本项目已读账本，不按 deps 拼路径。
+  return (id: string): Stop | undefined => {
+    const pending = [id], visited = new Set<string>();
+    while (pending.length) {
+      const current = pending.pop()!;
+      if (visited.has(current)) continue;
+      visited.add(current);
+      const book = index.get(current);
+      if (!book) continue;
+      if (book.stop) return {outcome:current===id && book.stop.result==="已放弃" ? "已放弃" : "已停止",at:time(book.stop.at)};
+      for (let i=book.deps.length-1;i>=0;i--) pending.push(book.deps[i]);
+    }
+  };
+}
+
+function fromBook(book: Book, stop?: Stop): Pick<RoundExecution,"rounds"|"followUpAt"> {
   const rows = book.rows.map(r=>r.value);
   if (!rows.length) return {rounds:unknownRounds};
-  const stopIndex = rows.findLastIndex(r=>r.type==="停" && (r.result==="已停止" || r.result==="已放弃"));
-  const stop = rows[stopIndex];
-  const stopped = stop && (stop.result==="已放弃" || !rows.slice(stopIndex+1).some(r=>r.type==="续跑" || r.resumeStop===stop.n));
   const merged = rows.some(r=>r.type==="合入" && !r.kind && (r.result==="成功" || /^(已合入(?:（未验证）)?|已在 dev)$/.test(result(r))));
-  const outcome = stopped ? stop.result==="已放弃" ? "已放弃" : "已停止" : merged ? "已合入" : "进行中";
+  const outcome = stop?.outcome ?? (merged ? "已合入" : "进行中");
   const reviewRounds = book.reviews.length || noRecord;
   const reviewAt = book.reviews.length>=3 ? time(book.reviews.at(-1)?.row.value.at) : undefined;
-  const followUpAt = Math.max(reviewAt ?? -Infinity,(stopped ? time(stop.at) : undefined) ?? -Infinity);
+  const followUpAt = Math.max(reviewAt ?? -Infinity,stop?.at ?? -Infinity);
   return {rounds:{reviewRounds,firstRoundMustFix:firstMustFix(book),...retests(rows),outcome},followUpAt};
 }
 
@@ -75,12 +96,13 @@ export function roundExecutions(project: Project, books: Book[]) {
   // 旧执行的登记只补项目、开工时间和卡类。不能用旧状态或检查投影冒充账本事实。
   const indexed = new Map<string,RoundExecution>(project.runs.map(r=>[r.id,{id:r.id,repo:r.repo,card:r.card,started:r.started,
     profile:str(r.task.profile).trim() || undefined,source:taskRef(r),rounds:unknownRounds}]));
+  const stopOf = stopLookup(books);
   for (const book of books) {
     const task = object(book.rows[0]?.value.task), name = str(task.card), file = join(project.tasks,book.id,"ledger.jsonl");
     const registration = indexed.get(book.id), legacy = registration?.repo===book.repo ? registration : undefined;
     const card = name && project.read.get(file,()=>project.path(name));
     indexed.set(book.id,{id:book.id,repo:book.repo,card:card || legacy?.card || "",batch:book.batch,started:time(book.at) ?? time(task.createdAt) ?? legacy?.started,
-      profile:str(task.profile).trim() || undefined,source:ref(file),...fromBook(book)});
+      profile:str(task.profile).trim() || undefined,source:ref(file),...fromBook(book,stopOf(book.id))});
   }
   return [...indexed.values()].sort((a,b)=>(a.started ?? -Infinity)-(b.started ?? -Infinity) || a.id.localeCompare(b.id));
 }

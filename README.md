@@ -163,7 +163,7 @@ bin/loop 续跑 "$executionId" --if-stop "$token" --json
 
 开工前可用 `node tools/coordinate.ts 开工 --project <项目目录> --card <待开工卡>` 只读预览上一批信号、关单证据及待沉淀条数，达阈值才显示完整提炼命令。指定卡时，`knowledgeWarnings` 按卡的 `base` 检查未提交知识，并提示是否漏填 `profile`。`previous.executions[].rounds` 列上一批每个执行的评审轮数、首轮必修数、复测次数、复测总耗时（毫秒）和结局；只算有正式结论的不同评审轮次，同轮复核不重复计。复测耗时按每次账本「开始」到结论相加，缺记录显示「无记录」，不补零。
 
-`roundIssueChecks` 列近 30 天内开工或出现相关结论、且评审至少 3 轮或当前已停止／已放弃的执行。`issue` 指向正文引用该执行编号的问题单（含 `issues/【history】/`）；找不到时只显示补建提醒，不增加 `blocked`，不改门禁 `ok` 或 `gaps.md`。
+`roundIssueChecks` 列近 30 天内开工或出现相关结论、且评审至少 3 轮或当前已停止／已放弃的执行。前置执行停止或放弃时，依赖它的执行记为「已停止」；只有执行自身放弃才记为「已放弃」。前置执行续跑解除停止后，下游结局和提醒随账本重新计算。`issue` 指向正文引用该执行编号的问题单（含 `issues/【history】/`）；找不到时只显示补建提醒，不增加 `blocked`，不改门禁 `ok` 或 `gaps.md`。
 
 `月报 --month YYYY-MM` 默认本机当前月。`month.snapshot` 列本月开工的每个执行及同样的 `rounds`；多仓以 `repo` 区分，填了 `profile` 的卡在各仓内汇总张数、平均评审轮数和平均首轮必修数。平均值不把「无记录」当零。`newActiveRules` 列目前为 `🟢生效`、`updatedAt` 落在该月的知识规则。逐执行读数、profile 汇总及规则名单随预览现算，不另存；原有 `--apply` 月度汇总归档仍保留。`查询`、`体检`、`月报`、`候选决定 --decision <文件>`（已有历史候选）也使用 `--project`。
 
