@@ -31,7 +31,7 @@ bin/loop 查询 --all --brief --json
 - `node tools/promote.ts 回退`：切回最近一次升级前的提交。不重装刚退掉的版本，有更新的合格版本才继续升级。
 - `node tools/promote.ts 安装定时`：为当前 macOS 用户每 300 秒运行一次检查；`node tools/promote.ts 卸载定时` 可停用。
 
-结果为 JSON；日志 `promote.jsonl` 在任务根上一级目录（默认 `~/.dev-loop/promote.jsonl`）。
+结果为 JSON；日志 `promote.jsonl` 在任务根上一级目录（默认 `~/.dev-loop/promote.jsonl`）。切换中断后，下次检查或回退会核对 HEAD、补记已完成的切换，并隔离未写完的日志尾行。
 
 ## 命令
 

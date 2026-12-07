@@ -1,18 +1,20 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { allTasks, hasLedger, taskOf } from "../src/core/store.ts";
 import { publicStatus } from "../src/core/view.ts";
-import { appendJson, atomicWrite, errorText, iso, jsonLines, withLock } from "../src/infra/files.ts";
+import { appendJson, atomicWrite, errorText, iso, ledgerLines, lock, optionalJson } from "../src/infra/files.ts";
 import { git } from "../src/infra/git.ts";
 import { APP_ROOT, tasksRoot } from "../src/infra/paths.ts";
 
 const label = "local.dev-loop.promote", devRef = "refs/remotes/origin/dev";
-const runGit = (...args: string[]) => git(APP_ROOT, args, {
+const gitEnv = {
   GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined, GIT_COMMON_DIR: undefined,
   GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0",
-});
+};
+const runGit = (...args: string[]) => git(APP_ROOT, args, gitEnv);
+const head = () => runGit("rev-parse", "--verify", "HEAD").trim();
 const dirty = () => runGit("--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none") !== "";
 const docPath = (p: string) => p.startsWith("docs/") || p.startsWith("issues/") || (!p.includes("/") && p.endsWith(".md"));
 
@@ -70,22 +72,55 @@ function rollback(from: string, history: Decision[]): Decision {
   return { action: "回退", from, to: last.from, cards: last.cards, rejected: from };
 }
 
-function changeProduction(command: "检查" | "回退", root: string) {
-  const file = join(dirname(root), "promote.jsonl");
-  mkdirSync(dirname(file), { recursive: true });
-  // 只串行本工具的检查和回退，不与开工加锁。
-  return withLock(file, () => {
-    if (command === "检查") runGit("fetch", "--no-tags", "--no-recurse-submodules", "origin", `+refs/heads/dev:${devRef}`);
-    const history = jsonLines<Decision>(file), from = runGit("rev-parse", "--verify", "HEAD").trim();
-    const result = command === "检查" ? check(from, root, history) : rollback(from, history);
-    if (result.action !== "跳过") {
-      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(result.to)) throw new Error("目标不是完整的提交号");
-      runGit("checkout", "--detach", "--no-overwrite-ignore", result.to);
+type LogRow = Decision & { at: string };
+type Intent = { index: number; row: LogRow };
+
+function recoverLog(file: string, pending: string) {
+  const log = ledgerLines<LogRow>(file);
+  const append = (row: LogRow) => {
+    appendJson(file, row, log.torn);
+    log.torn = false;
+    log.rows.push(row);
+  };
+  const intent = optionalJson<Intent>(pending);
+  if (intent) {
+    const { index, row } = intent, recorded = log.rows[index];
+    if (recorded) {
+      if (JSON.stringify(recorded) !== JSON.stringify(row)) throw new Error("未完成的切换意图与日志不符");
+    } else {
+      const current = head();
+      if (current === row.to) append(row);
+      else if (current !== row.from) throw new Error(`生产 HEAD ${current} 不在待确认切换 ${row.from} → ${row.to} 的两端`);
+      // 尚未切换不算成功，也不重放旧决定；照当前命令和条件重新判断。
     }
+    rmSync(pending, { force: true });
+  }
+  return { history: log.rows, append };
+}
+
+function changeProduction(command: "检查" | "回退", root: string) {
+  const file = join(dirname(root), "promote.jsonl"), pending = join(dirname(root), "promote.pending.json");
+  mkdirSync(dirname(file), { recursive: true });
+  // 只串行本工具的检查和回退。Git 继承锁，父进程退出也不抢在 checkout 结束前核对 HEAD。
+  const unlock = lock(file, 2000);
+  try {
+    const { history, append } = recoverLog(file, pending);
+    if (command === "检查") runGit("fetch", "--no-tags", "--no-recurse-submodules", "origin", `+refs/heads/dev:${devRef}`);
+    const from = head(), result = command === "检查" ? check(from, root, history) : rollback(from, history);
     const row = { at: iso(), ...result };
-    if (row.action !== "跳过" || row.reason !== history.at(-1)?.reason) appendJson(file, row);
+    if (row.action === "跳过") {
+      if (row.reason !== history.at(-1)?.reason) append(row);
+    } else {
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(row.to)) throw new Error("目标不是完整的提交号");
+      atomicWrite(pending, JSON.stringify({ index: history.length, row }));
+      execFileSync("git", ["checkout", "--detach", "--no-overwrite-ignore", row.to], {
+        cwd: APP_ROOT, env: { ...process.env, ...gitEnv }, stdio: ["ignore", "pipe", "pipe", unlock.fd],
+      });
+      append(row);
+      rmSync(pending, { force: true });
+    }
     return row;
-  });
+  } finally { unlock(); }
 }
 
 export function timerPlist(root = tasksRoot()) {

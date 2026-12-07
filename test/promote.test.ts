@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { Ledger } from "../src/core/store.ts";
 import { defaults } from "../src/infra/config.ts";
+import { ledgerLines } from "../src/infra/files.ts";
 import { timerPlist } from "../tools/promote.ts";
 import { configureFixtureHost } from "./fixture-host.ts";
 
@@ -14,6 +15,34 @@ const source = dirname(import.meta.dirname), tool = "tools/promote.ts";
 function write(file: string, text: string) {
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, text);
+}
+
+type Fault = "kill-before-log" | "kill-after-rollback-log" | "short-write" | "kill-before-checkout";
+function injectFault(fault: Fault) {
+  return "data:text/javascript," + encodeURIComponent(`
+import cp from 'node:child_process'; import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+const fault = ${JSON.stringify(fault)}, kill = () => process.kill(process.pid, 'SIGKILL');
+if (fault === 'kill-before-checkout') {
+  const exec = cp.execFileSync;
+  cp.execFileSync = (bin, args, ...rest) => {
+    if (bin === 'git' && args[0] === 'checkout') kill();
+    return exec(bin, args, ...rest);
+  };
+} else {
+  const append = fs.appendFileSync;
+  fs.appendFileSync = (file, data, ...rest) => {
+    if (typeof file !== 'string' || !file.endsWith('/promote.jsonl')) return append(file, data, ...rest);
+    if (fault === 'short-write') {
+      const bytes = Buffer.from(data);
+      append(file, bytes.subarray(0, Math.floor(bytes.length / 2)), ...rest);
+      throw new Error('ENOSPC: 写入部分日志后磁盘满');
+    }
+    if (fault === 'kill-before-log') return kill();
+    append(file, data, ...rest);
+    if (String(data).includes('"action":"回退"')) kill();
+  };
+}
+syncBuiltinESMExports();`);
 }
 
 function fixture(t: TestContext) {
@@ -56,9 +85,11 @@ function fixture(t: TestContext) {
     write(join(dir, "ledger.jsonl"), JSON.stringify({ type: "开工", n: 1, at, task }) + "\n");
     return new Ledger(dir);
   };
-  const run = (command = "检查") => JSON.parse(output(process.execPath, [join(prod, tool), command], dir));
-  const logText = () => readFileSync(join(dirname(tasks), "promote.jsonl"), "utf8");
-  const log = () => logText().trimEnd().split("\n").map(line => JSON.parse(line));
+  const run = (command = "检查", fault?: Fault) => JSON.parse(output(process.execPath,
+    [...(fault ? ["--import", injectFault(fault)] : []), join(prod, tool), command], dir));
+  const logFile = join(dirname(tasks), "promote.jsonl");
+  const logText = () => readFileSync(logFile, "utf8");
+  const log = () => ledgerLines<{ action: string; rejected?: string }>(logFile).rows;
   return { before, prod, dev, tasks, git, head, commit, merge, ordinary, execution, run, log, logText };
 }
 
@@ -174,6 +205,60 @@ test("A7：回退追加一行，同一版本拒用，新合入后恢复升级", 
   assert.equal(f.head(), next);
   assert.equal(upgrade.to, next);
   assert.deepEqual(upgrade.cards, ["甲", "乙"]);
+});
+
+test("首次升级未记账被杀仍可回退；完整回退记录不会重复补记", t => {
+  const f = fixture(t), merged = f.merge("甲");
+  assert.throws(() => f.run("检查", "kill-before-log"), { signal: "SIGKILL" });
+  assert.equal(f.head(), merged);
+  assert.equal(f.logText(), "");
+  assert.throws(() => f.run("回退", "kill-after-rollback-log"), { signal: "SIGKILL" });
+  assert.equal(f.head(), f.before);
+  const complete = f.log();
+  assert.deepEqual(complete.map(r => r.action), ["升级", "回退"]);
+  assert.equal(f.run().rejected, merged);
+  assert.deepEqual(f.log().slice(0, -1), complete);
+  assert.equal(f.head(), f.before);
+});
+
+test("回退日志写到一半失败，检查补记拒用而不是重新安装", t => {
+  const f = fixture(t), merged = f.merge("甲"), upgraded = f.run();
+  assert.throws(() => f.run("回退", "short-write"), /ENOSPC/);
+  assert.equal(f.head(), f.before);
+  const torn = f.logText();
+  assert.ok(!torn.endsWith("\n"));
+  assert.deepEqual(f.log(), [upgraded]);
+  const refused = f.run();
+  assert.equal(refused.rejected, merged);
+  assert.equal(f.head(), f.before);
+  assert.ok(f.logText().startsWith(torn));
+  assert.deepEqual(f.log().map(r => r.action), ["升级", "回退", "跳过"]);
+  assert.equal(f.log()[1].rejected, merged);
+});
+
+test("普通跳过写坏尾行也不妨碍用旧记录回退", t => {
+  const f = fixture(t);
+  f.merge("甲");
+  const upgrade = f.run();
+  assert.throws(() => f.run("检查", "short-write"), /ENOSPC/);
+  const torn = f.logText();
+  assert.ok(!torn.endsWith("\n"));
+  const back = f.run("回退");
+  assert.equal(f.head(), f.before);
+  assert.ok(f.logText().startsWith(torn));
+  assert.deepEqual(f.log(), [upgrade, back]);
+});
+
+test("切换前中断，后续检查不重放旧决定", t => {
+  const f = fixture(t);
+  f.merge("甲");
+  assert.throws(() => f.run("检查", "kill-before-checkout"), { signal: "SIGKILL" });
+  assert.equal(f.head(), f.before);
+  f.execution("exec-新开工");
+  const blocked = f.run();
+  assert.deepEqual(blocked.activeExecutions, ["exec-新开工"]);
+  assert.equal(f.head(), f.before);
+  assert.deepEqual(f.log(), [blocked]);
 });
 
 test("A8：连续三次检查同一原因，只记一行", t => {
