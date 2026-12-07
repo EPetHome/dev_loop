@@ -16,6 +16,7 @@ export type RuleEvent = {event:"injected"|"cited"|"overturned"|"penetrated";rule
 export type Bug = {file:string;at:string;text:string;incident:string};
 const resultOf = (row:Doc) => str(object(row.check).result ?? row.result);
 const reviewName = /^review-(?!input-|reformat-).+-r(\d+)(?:-a\d+)?\.md$/;
+export const bugName = /^【bug】.+\.md$/;
 const version = (v:unknown) => typeof v==="string" && /^[a-f0-9]{64}$/.test(v) ? v : null;
 
 export function readBooks(repos: readonly string[], tasks: string, warnings: Notice[]) {
@@ -93,7 +94,7 @@ export function readBooks(repos: readonly string[], tasks: string, warnings: Not
 export function readBugs(repo: string, issuesDir: string, warnings: Notice[], now: number) {
   const read=new Reader(repo,warnings);
   return read.list(issuesDir).flatMap((e):Bug[]=>{
-    if (!e.isFile() || !/^【bug】.+\.md$/.test(e.name)) return [];
+    if (!e.isFile() || !bugName.test(e.name)) return [];
     const file=join(issuesDir,e.name), text=read.text(file);
     if (!text) return [];
     return [{file,at:new Date(now).toISOString(),text,incident:e.name.slice("【bug】".length,-3)}];

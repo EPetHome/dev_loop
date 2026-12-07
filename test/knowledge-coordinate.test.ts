@@ -1,6 +1,6 @@
 import test, {type TestContext} from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { dirname, join, relative } from "node:path";
@@ -548,7 +548,7 @@ test("K1 A10：按账本现算误报率、失效锚点及穿透；观察期不�
 
 test("K1 A10 复审：首次收集历史线索后立即提炼，仍保护完整 30 天",t=>{
   const f=fixture(t), oldAt=new Date(now-60*day).toISOString(), legacy=recorded(f,"before-k1",oldAt,false);
-  legacy.fact({type:"答复",text:"重试时保留旧值"});
+  legacy.review(1,PASS+receiptText("无","重试时保留旧值"));
   for (const _ of [0,1]) legacy.fact({type:"复测",kind:"产品",check:{result:"失败"}});
   writeIndex(f.repo,"R-legacy");
   const rule=writeRule(f.repo,"R-legacy"), original=read(rule);
@@ -562,7 +562,7 @@ test("K1 A10 复审：首次收集历史线索后立即提炼，仍保护完整 
   const first=run(f,"收集");
   assert.equal(first.observeOnly,true); assert.equal(first.appended,2);
   const stored=readGaps(f.repo);
-  assert.deepEqual([...stored.data.values()].map(({gap})=>gap.at),[oldAt,oldAt]);
+  assert.deepEqual([...stored.data.values()].map(({gap})=>[gap.kind,gap.at]),[["评审缺口",oldAt],["反复返修",oldAt]]);
   assert.throws(()=>run(f,"提炼",[],now+1),/首月仅观测/);
   assert.equal(stored.adoptedAt,now);
   assert.deepEqual(readdirSync(join(f.repo,".dev-loop-coord")),["gaps.md"]);
@@ -704,19 +704,95 @@ test("K1 T5：不默认跨项目读盘；显式共享只有脱敏摘要和出处
   assert.throws(()=>run(f,"提炼",["--cross-project",other]),/普通路径/);
 });
 
-test("K1 gaps：反复返修、复测失败、本人纠正和连续同类零命中；排除流程口令",t=>{
+test("K1 gaps / K11 A1：评审缺口、反复返修、复测失败和连续同类零命中照收，不收本人纠正",t=>{
   const f=fixture(t); writeIndex(f.repo,"R4"); const r=writeRule(f.repo,"R4",{globs:[]}), pinned={R4:digest(read(r))};
   write(join(f.repo,".autoreview.json"),JSON.stringify({knowledge:{zombieZeroHitBatches:2}}));
-  const b=recorded(f,"a-repair");
+  const b=recorded(f,"a-repair"), clue="并发时需保留原值";
   b.review(1,must(1)+receiptText(),"必修",pinned); b.review(2,must(1)+receiptText(),"必修",pinned);
-  b.review(3,PASS+receiptText(),"通过",pinned); b.fact({type:"完成"});
+  const review=b.review(3,PASS+receiptText("无",clue),"通过",pinned); b.fact({type:"完成"});
   for (const _ of [0,1]) b.fact({type:"复测",kind:"产品",check:{result:"失败"}});
-  for (const [type,text] of [["窗口原话","合入并部署"],["窗口原话","请看看"],["答复","继续"],["窗口原话","更正：重试时先保留原状态"],["答复","重试必须幂等"]]) b.fact({type,text});
+  // 本人答复和协调方代答都以同样的「答复」类型入账。
+  for (const text of ["重试必须幂等","保持 120 秒","继续"]) b.fact({type:"答复",text,todo:"本人答复："+text});
+  for (const text of ["更正：重试时先保留原状态","合入并部署","请看看"]) b.fact({type:"窗口原话",text});
   const second=recorded(f,"b-pass"); second.review(1,PASS+receiptText(),"通过",pinned); second.fact({type:"完成"});
-  const c=run(f,"收集"); assert.equal(c.appended,5);
-  assert.deepEqual(c.newGaps.map((g:any)=>g.kind).sort(),["反复返修","反复返修","本人纠正","本人纠正","规则探针"].sort());
-  assert.match(read(gapsPath(f.repo)),/僵尸\/连续零命中/);
-  assert.doesNotMatch(read(gapsPath(f.repo)),/请看看|合入并部署|继续/);
+  const c=run(f,"收集"); assert.equal(c.appended,4);
+  assert.deepEqual(c.newGaps.map((g:any)=>g.kind).sort(),["反复返修","反复返修","评审缺口","规则探针"].sort());
+  const {text,source}=c.newGaps.find((g:any)=>g.kind==="评审缺口");
+  assert.deepEqual([text,source],[clue,{file:review}]);
+  const raw=read(c.file);
+  assert.match(raw,/僵尸\/连续零命中/);
+  assert.doesNotMatch(raw,/本人纠正|重试必须幂等|保持 120 秒|更正：|请看看|合入并部署|继续/);
+});
+
+const bugIssue=(issues:string,name:string,status="待修复",rest="")=>
+  write(join(issues,`【bug】${name}.md`),`# 【bug】${name}\n\n状态：${status}\n${rest}`);
+
+test("K11 A2/A4：只结清已关闭问题的线索；待修复不重复追加，穿透统计不变",t=>{
+  const f=fixture(t), issues=join(f.repo,"issues"), file=seed(f.repo,1);
+  const open=bugIssue(issues,"仍待修复","待修复","\n## 旧记录\n状态：已解决（仅为正文示例）\n");
+  const closing=new Map([
+    [bugIssue(issues,"已完成的误判","待修复","本该拦住：[[R1]] 漏检\n"),"已解决（关闭原因：完成）已补回归"],
+    [bugIssue(issues,"同类误判"),"重复，已并入主单"],
+    [bugIssue(issues,"撤下的功能"),"不做：功能已撤下"]
+  ]);
+  assert.equal(run(f,"收集").appended,4);
+  const before=readGaps(f.repo), rows=[...before.data.values()];
+  assert.equal(run(f,"收集").appended,0);
+  assert.equal(read(file),before.raw);
+  assert.equal(rows.find(({gap})=>gap.source.file===open)?.gap.status,"待处理");
+  const stats=run(f,"rule-events");
+  assert.deepEqual(stats.events.map((e:any)=>[e.event,e.ruleId]),[["penetrated","R1"]]);
+
+  for (const [bug,status] of closing) write(bug,read(bug).replace("状态：待修复","状态："+status));
+  const result=run(f,"收集");
+  assert.equal(result.appended,0);
+  assert.deepEqual(result.ruleStats,stats.stats);
+  assert.deepEqual(run(f,"rule-events"),stats);
+  const changed=new Set(rows.filter(({gap})=>closing.has(gap.source.file)).map(({line})=>line));
+  assert.equal(changed.size,3);
+  const expected=before.lines.map((line,i)=>changed.has(i) ? line.replace("| 待处理 |","| 已处理 |") : line).join("\n");
+  assert.equal(read(file),expected);
+  assert.equal(run(f,"开工").pendingGaps,2,"已结清问题不再计入待处理");
+  assert.equal(run(f,"收集").appended,0);
+  assert.equal(read(file),expected);
+});
+
+test("K11 A3：只把同名移进历史的问题结清，不把删除或同名旧档当成关闭",t=>{
+  const f=fixture(t), issues=join(f.repo,"issues"), history=join(issues,"【history】");
+  const moved=bugIssue(issues,"已归档","待修复","本该拦住：[[R1]] 漏检\n"), missing=bugIssue(issues,"未归档就删除");
+  bugIssue(issues,"重开后仍待修复");
+  assert.equal(run(f,"收集").appended,3);
+  assert.equal(run(f,"rule-events").events.length,1);
+  const before=readGaps(f.repo);
+  bugIssue(history,"重开后仍待修复","已解决");
+  renameSync(moved,join(history,"【bug】已归档.md"));
+  rmSync(missing);
+  const result=run(f,"收集"); assert.equal(result.appended,0);
+  assert.deepEqual(run(f,"rule-events").events,[],"规则统计仍不扫描历史");
+  const line=[...before.data.values()].find(({gap})=>gap.source.file===moved)!.line;
+  before.lines[line]=before.lines[line].replace("| 待处理 |","| 已处理 |");
+  assert.equal(read(result.file),before.lines.join("\n"));
+});
+
+test("K11 A5：收集和开工兼容待处理及忽略的旧本人纠正行",t=>{
+  const f=fixture(t), file=seed(f.repo,0);
+  appendFileSync(file,`| ${at} | 旧答复 | 本人纠正 | 待处理 | ledger.jsonl#L2 | ${digest("old-reply")} |\n`+
+    `| ${at} | 旧原话 | 本人纠正 | 忽略 | ledger.jsonl#L3 |\n`);
+  const legacy=read(file), result=run(f,"收集");
+  assert.equal(result.appended,0); assert.deepEqual(result.warnings,[]);
+  const collected=read(file); assert(collected.endsWith(legacy),"首次收集仅补接入标记，旧行字节不变");
+  const opening=run(f,"开工");
+  assert.deepEqual(opening.knowledgeWarnings,[]); assert.equal(opening.pendingGaps,1);
+  assert.equal(read(file),collected);
+});
+
+test("K11 A6：从未收集过的已关闭或已归档问题不产生线索",t=>{
+  const f=fixture(t), issues=join(f.repo,"缺陷单");
+  write(join(f.repo,".dev-loop-coord.json"),JSON.stringify({issues:"缺陷单"}));
+  for (const status of ["已解决（关闭原因：完成）","重复","不做"]) bugIssue(issues,status,status);
+  bugIssue(join(issues,"【history】"),"早已归档");
+  const result=run(f,"收集");
+  assert.equal(result.appended,0); assert(!existsSync(result.file));
 });
 
 const exec=promisify(execFile);
