@@ -18,11 +18,12 @@ async function scene(t:TestContext) {
   const {commit}=await deliver(), window=receiptWindow(x);
   const book=()=>new Ledger(x.dir);
   const append=<T>(fn:(l:Ledger)=>T)=>locked(x.dir,fn);
+  const tickActions=()=>(f.pulse(x.dir).decisions as {action:string}[]).map(r=>r.action);
   const tickOnce=(action:string)=>{
     append(()=>{}); // 前一个 worker 可能已写结论但尚未释放锁。
-    assert.deepEqual((f.pulse(x.dir).decisions as {action:string}[]).map(r=>r.action),[action]);
+    assert.deepEqual(tickActions(),[action]);
   };
-  return {x,book,append,window,deliver,change,commit,tickOnce};
+  return {x,book,append,window,deliver,change,commit,tickOnce,tickActions};
 }
 
 // 只构造检查历史；发回、作废和未交付事件由真实调度规则生成。
@@ -100,7 +101,9 @@ test("A2 · 组长发话后交付新提交，按新提交复测和评审",async 
   assert.equal(reused,false);
   s.tickOnce("启动复测");
   await until(s.x.dir,()=>s.book().last("复测"),r=>r?.sha===commit && r.check?.result==="通过", "新提交复测",12000);
-  s.tickOnce("启动评审");
+  // 复测落账后，收尾或组长仍可能持有卡锁；非阻塞 tick 拿不到锁时不返回动作。
+  const actions=await until(s.x.dir,s.tickActions,r=>r.length>0,"新提交启动评审",12000);
+  assert.deepEqual(actions,["启动评审"]);
   await until(s.x.dir,()=>s.book().last("评审"),r=>r?.sha===commit && r.check?.result==="通过", "新提交评审",12000);
 });
 
