@@ -8,6 +8,7 @@ import { inside, safeRelative } from "../infra/config.ts";
 import { knowledgeFor } from "../core/knowledge.ts";
 import { hitsPath } from "../core/knowledge-format.ts";
 import { Ledger, hasLedger, locked, type Entry } from "../core/store.ts";
+import { stopControl } from "../core/control.ts";
 import { noticeType, projectedStop, pendingStarts, state, windowStep } from "../core/state.ts";
 import { phaseView } from "../core/view.ts";
 interface Context {
@@ -47,8 +48,15 @@ export function registerPi(pi:Pi, {env=process.env,every=setInterval,clear=clear
     const handled=locked(dir,l=>{
       if (l.rows.findLast(r=>r.type==="窗口" && r.status==="开")?.n!==window || projectedStop(l)) return;
       const s=data.type==="窗口原话" ? state(l,false) : undefined;
+      const wait=s?.wait, step=s && windowStep(data.text);
+      if (s && wait?.type==="等本人" && wait.by && data.text?.trim() && !step && !s.suspended && !s.merged && !s.released
+        && stopControl(l,s)?.action==="答复") {
+        // 输入仍由 Pi 原样送达；只登记答复，不排队重送。
+        l.add({type:"答复",ref:window,resumeWait:wait.n,channel:"pi-tui",text:data.text});
+        return;
+      }
       l.add({type:"窗口",ref:window,...data});
-      return s && (s.side("释放")?.value?.released || s.finishFrom && !s.wait && !s.question && !s.suspended && !s.todo.length && windowStep(data.text));
+      return s && (s.side("释放")?.value?.released || s.finishFrom && !s.wait && !s.question && !s.suspended && !s.todo.length && step);
     });
     wake(dir,env);
     if (handled) return {action:"handled"};
