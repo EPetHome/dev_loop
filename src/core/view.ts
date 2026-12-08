@@ -176,7 +176,8 @@ export function publish(l:Ledger,checkedAt?:number,prepared?:CardState) {
     update("task.json",JSON.stringify(l.task,null,2)+"\n");
     lines("checks.jsonl",l.checks);
     for (const [type,name] of [["答复","answers.jsonl"],["窗口原话","窗口原话.jsonl"]]) {
-      const records=l.rows.filter(r=>r.type===type).map(({at,text})=>({at,text,...(type==="窗口原话" && {source:"pi-tui"})}));
+      const records=l.rows.filter(r=>r.type===type || type==="窗口原话" && r.type==="答复" && r.channel==="pi-tui")
+        .map(({at,text})=>({at,text,...(type==="窗口原话" && {source:"pi-tui"})}));
       if (records.length) lines(name,records);
     }
     const minor=l.rows.flatMap(r=>r.type==="评审" && r.value?.minor && r.value.minor!=="无" ? [r.value.minor] : []);

@@ -37,7 +37,7 @@ function windowView(x: Task, receiveMessages = false, persist = appendFileSync) 
   const file=write(join(x.dir,"sessions","test-session.jsonl"),
     [{type:"session",id:"test-session"},...history].map(e=>JSON.stringify(e)+"\n").join(""));
   let refresh: (() => void) | undefined, title: string | undefined, status: string | undefined;
-  const messages: string[] = [], branch: SessionEntry[] = [...history];
+  const messages: string[] = [], sendAttempts: string[] = [], branch: SessionEntry[] = [...history];
   const link=()=>({id:`entry-${branch.length}`,parentId:branch.at(-1)?.id ?? null});
   const ctx = {
     cwd: x.worktree, mode: "tui", hasUI: true, isIdle: () => receiveMessages,
@@ -51,6 +51,7 @@ function windowView(x: Task, receiveMessages = false, persist = appendFileSync) 
   };
   const handlers = new Map<string, (event: unknown, context: typeof ctx) => unknown>();
   registerPi({on: (name, fn) => handlers.set(name, fn), sendMessage: (m, opts) => {
+    sendAttempts.push(m.content);
     assert(receiveMessages, "本用例只刷新标题");
     assert.equal(m.display, true);
     assert.equal(opts.triggerTurn, false, "通知不应另开模型轮次");
@@ -77,7 +78,7 @@ function windowView(x: Task, receiveMessages = false, persist = appendFileSync) 
       const entry={type:"message",...link(),message:{role:"user",content}};
       branch.push(entry); appendFileSync(file,JSON.stringify(entry)+"\n");
       return entry;
-    }, file, branch, messages
+    }, file, branch, messages, sendAttempts
   };
 }
 
@@ -158,6 +159,103 @@ test("T19 A1/A2/A4 · 组长上报期间 Pi 标题随窗口忙闲变化，答复
   const reply = await f.call(["答复", x.executionId, "--话", "保留旧入口。"]);
   assert.equal(reply.status.state, "working");
   assertWindow(view, x, "开发中");
+});
+
+for (const [by, wait] of [["组长", "需求疑问"], ["看门狗", "开发推不动"]] as const) test(`窗口答复 A1/A2/A4 · ${by}的${wait}由原窗首句答复`, async t => {
+  const f = fixture(t), x = await f.prepare(), view = windowView(x, true);
+  const query = async () => (await f.call(["查询", x.executionId])).executions[0];
+  const report = locked(x.dir, l => {
+    l.add({type: "送达", ref: l.last("窗口")!.n, sent: [l.open.n]});
+    return l.add({type: "等本人", by, wait, text: "要定：是否保留旧入口？"});
+  });
+  const before = await query();
+  assert.equal(before.state, "input_required");
+  assert.match(view.refresh().title!, /^【等你】/);
+  const token = before.loop.control.token, words = "保留旧入口。\n新入口按原计划做。";
+  assert.equal(view.input(words), undefined, "不拦截 Pi 自己送入对话的输入");
+  view.laterTurn(words); // 模拟 Pi 将未拦截的输入写入会话。
+
+  const after = await query();
+  assert.notEqual(after.state, "input_required", "已在窗口答复，上报不应仍在等待");
+  assert.equal(after.loop.wait, null);
+  assert.equal(after.loop.answerCount, before.loop.answerCount + 1);
+  assert(after.loop.facts.stops.at(-1).resolvedBy);
+  const answer = new Ledger(x.dir).last("答复")!;
+  assert.equal(answer.resumeWait, report.n);
+  assert.equal(answer.text, words);
+  const assertDeliveredOnce = () => {
+    assert.doesNotMatch(view.refresh().title!, /【等你】/);
+    assert.deepEqual(view.branch.filter(e => e.message?.content === words).map(e => e.message?.role), ["user"]);
+    assert.deepEqual(view.sendAttempts, [], "不得再送一次答复");
+  };
+  assertDeliveredOnce();
+
+  if (by === "组长") {
+    await assert.rejects(f.call(["答复", x.executionId, "--if-stop", token, "--话", "不应受理的重复答复"]), (e: {stderr: string}) => {
+      assert.deepEqual(JSON.parse(e.stderr).error.result, {executionId: x.executionId, guard: token, accepted: false, refused: "scene_changed"});
+      return true;
+    });
+    assertDeliveredOnce();
+  }
+  const aside = "后面有空再看其他细节。";
+  view.input(aside);
+  assert.equal((await query()).loop.answerCount, before.loop.answerCount + 1, "同一上报之后的原话不再算答复");
+
+  if (by === "组长") {
+    write(join(x.worktree, "src/app.txt"), "保留旧入口后的新交付\n");
+    const {commit} = await f.call(["交付"], x.worktree, {LOOP_TASK_DIR: x.dir});
+    const l = await f.pump(x.dir, l => l.last("评审")?.sha === commit && !!l.last("组长"));
+    const review = readFileSync(join(x.dir, "review-input-r1.md"), "utf8");
+    assert(review.split("## 本人答复\n")[1]?.split("\n## ")[0].includes(words));
+    const quotes = review.split("## 本人在窗口里说的话\n")[1]?.split("\n## ")[0];
+    assert(quotes?.includes(aside) && !quotes.includes(words), "已登记答复不再作为仅供参考的原话给评审");
+    const lead = readFileSync(join(x.dir, "lead", `wake-${l.last("组长")!.ref}.md`), "utf8");
+    assert(lead.split("## 本人答复\n")[1]?.split("\n## ")[0].includes(`- #${answer.n} ${words}`));
+    const summary = readFileSync(join(x.dir, "summary.md"), "utf8").split("## 组长替你定了什么")[1];
+    assert(summary?.includes(`上报 #${report.n}（${by}）：${report.text}\n答复 #${answer.n}：${words}`));
+  } else f.pulse(x.dir);
+  const quotes = readFileSync(join(x.dir, "窗口原话.jsonl"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(quotes, [{at: answer.at, text: words, source: "pi-tui"}, {at: new Ledger(x.dir).last("窗口原话")!.at, text: aside, source: "pi-tui"}]);
+});
+
+test("窗口答复 A3 · 只关闭接受答复的开发上报，不把命令或 Esc 当答复", async t => {
+  const f = fixture(t), x = await f.prepare(), view = windowView(x, true);
+  const query = async () => (await f.call(["查询", x.executionId])).executions[0];
+  for (const [wait, scene, words] of [
+    ["轮数用完", "续跑", "继续保留旧入口。"],
+    ["环境修不好", "续跑", "环境已经修好。"],
+    ["需求疑问", "收尾命令", "合入"],
+    ["需求疑问", "Esc", "先等等。"],
+    ["需求疑问", "已合入", "保留现状。"],
+    ["环境修不好", "部署回退失败", "保留发布版本。"],
+  ] as const) await t.test(`${wait} / ${scene}`, async () => {
+    locked(x.dir, l => {
+      const sha = x.baseCommit, step = scene === "部署回退失败" ? "部署" : undefined;
+      let retryOf: number | undefined;
+      if (scene === "已合入") {
+        l.add({type: "提交", sha, value: {commit: sha}});
+        l.add({type: "合入", sha, result: "成功"});
+        const intent = l.add({type: "推送意图", step: "推送", sha});
+        retryOf = l.add({type: "推送", sha, intent: intent.n, result: "失败"}).n;
+      }
+      if (step) {
+        const start = l.add({type: "部署开始", sha, ref: l.rows.at(-1)!.n});
+        l.add({type: "部署", step, sha, repair: start.ref, result: "失败", kind: "环境"});
+      }
+      l.add({type: "等本人", wait, by: step ? undefined : "组长", step: retryOf ? "推送" : step, ...(retryOf && {retryOf, sha}), text: scene});
+    });
+    if (scene === "Esc") { view.busy(); view.abort(); }
+    const before = await query();
+    assert.equal(before.state, "input_required");
+    view.input(words);
+    const after = await query();
+    assert.equal(after.state, "input_required");
+    assert.equal(after.loop.wait, before.loop.wait);
+    assert.equal(after.loop.answerCount, before.loop.answerCount);
+    assert.equal(after.loop.facts.stops.at(-1).resolvedBy, null);
+    assert.equal(new Ledger(x.dir).last("窗口原话")?.text, words);
+    locked(x.dir, l => l.add({type: "续跑"})); // 独立样本之间关闭上一条上报。
+  });
 });
 
 const quoteIntents = (l: Ledger) => l.rows.filter(r => r.type === "合入意图");
