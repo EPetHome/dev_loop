@@ -32,7 +32,10 @@ export async function deploy(l:Ledger,j:Entry):Promise<Outcome> {
   const start=Date.now(), t=l.task, sha=j.sha!, cfg=t.config.deploy;
   if (!cfg || j.auto && (!cfg.check || !cfg.rollback)) throw new InputError("未登记可用的 deploy.cmd/check/rollback");
   const books=peers(l), interrupted=j.repair ? pendingDeploy(new Ledger(l.dir)) : undefined;
-  const last=books.flatMap(b=>b.rows.filter(r=>(r.type==="部署" || r.type==="退回") && r.result==="成功")).sort((a,b)=>a.at.localeCompare(b.at)).at(-1);
+  const history=books.flatMap(b=>b.rows
+    .filter(r=>(r.type==="部署" || r.type==="退回") && r.result==="成功")
+    .map(row=>({row,executionId:b.task.executionId}))).sort((a,b)=>a.row.at.localeCompare(b.row.at));
+  const last=history.at(-1)?.row;
   if (j.repair ? interrupted?.ref!==j.repair || interrupted.sha!==sha || last && last.at>interrupted.at : books.some(pendingDeploy))
     throw new InputError("线上仍有待确认的部署，必须先回退原尝试");
   const own=join(l.dir,`deploy-${sha.slice(0,7)}-${j.n}`), evidenceDir=interrupted?.value.evidenceDir || own,
@@ -41,6 +44,18 @@ export async function deploy(l:Ledger,j:Entry):Promise<Outcome> {
   if (j.step==="部署" && !interrupted) {
     verifiedTest=requireGate(new Ledger(l.dir),sha).verifiedTest;
     if (j.intent && !onDev) throw new InputError("交付提交未在本地 dev 上");
+    // 退回只弹出最近的成功部署，栈顶才是当前线上版本。
+    const stack:typeof history=[];
+    for (const item of history) {
+      if (item.row.type==="部署") stack.push(item);
+      else stack.pop();
+    }
+    const live=stack.at(-1);
+    if (live) {
+      const liveSha=live.row.sha!;
+      if (!isAncestor(t.repo,liveSha,sha))
+        throw new InputError(`线上是 ${liveSha.slice(0,7)}（${live.executionId} 部署），本次提交 ${sha.slice(0,7)} 不包含它；把 dev 合进本卡、重新交付后再部署`);
+    }
   }
   if (j.step==="退回" && (last?.type!=="部署" || last.value?.executionId!==t.executionId || !cfg.rollback)) throw new InputError("只能退回项目最新一次部署，且须登记 rollback");
   const steps:{name:string;path:string;code:number;seconds:number;killed:boolean}[]=[];
