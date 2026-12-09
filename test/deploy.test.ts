@@ -1,9 +1,9 @@
-import { describe, test } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, symlinkSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { fixture, checkedFixture, fakeLeadActions, write, writeFixtureScript, deliverAndSettle, until, sq, getJson, MUST, ROOT } from "./helpers.ts";
-import { Ledger, locked } from "../src/core/store.ts";
+import { Ledger, locked, type Task } from "../src/core/store.ts";
 import { pathToFileURL } from "node:url";
 import { state } from "../src/core/state.ts";
 import { alive, signalProcess, type Identity } from "../src/infra/exec.ts";
@@ -56,9 +56,66 @@ fi`,`[ ! -f "$LOOP_TASK_DIR/fail-check" ]`,`if [ -f "$LOOP_TASK_DIR/hold-rollbac
   ${pauseRelease}
 fi
 echo "$LOOP_DEPLOY_FAILED" >> "$LOOP_EVIDENCE_DIR/rollback-cause"`);
+function onlineProject(t:TestContext) {
+  const f=fixture(t,{config:{deploy:{cmd:"deploy.sh",check:"check.sh",rollback:"rollback.sh"}}});
+  for (const [script,step] of [["deploy","cmd"],["check","check"],["rollback","rollback"]])
+    writeFixtureScript(join(f.repo,script+".sh"),"sh",`echo ${step} >> "$LOOP_TASK_DIR/deploy-steps"\n`);
+  f.git("add","deploy.sh","check.sh","rollback.sh"); f.git("commit","-m","record deployment script calls");
+  return f;
+}
+async function preparePeer(f:ReturnType<typeof fixture>,name:string) {
+  const card=write(join(f.repo,name+".json"),JSON.stringify({...f.raw,name}));
+  const {executionId,taskDir}=await f.call(["启动",card]); await f.call(["准备",executionId]);
+  return new Ledger(taskDir).task;
+}
+async function mergeDelivery(f:ReturnType<typeof fixture>,task:Task,file:string) {
+  write(join(task.worktree,"src",file+".txt"),file+"\n");
+  const {commit}:{commit:string}=await deliverAndSettle(task.dir);
+  assert.equal((await f.call(["合入",task.executionId])).commit,commit);
+  return commit;
+}
 // 不与同组另一份真实部署争用；用例内的部署、退出、补偿进程仍独立运行。
 describe("隔离部署与恢复",{concurrency:1},registerCases);
 function registerCases() {
+test("线上版本 A1/A2/A4 · 首次与后继部署成功，分叉提交被拒，退回后恢复上一版核对",async t=>{
+  const f=onlineProject(t), a=await f.prepare(), b=await preparePeer(f,"B");
+  const aSha=await mergeDelivery(f,a,"a");
+  assert.equal((await f.call(["部署",a.executionId])).commit,aSha);
+  assert.equal(readFileSync(join(a.dir,"deploy-steps"),"utf8"),"cmd\ncheck\n");
+  const c=await preparePeer(f,"C"), bSha=await mergeDelivery(f,b,"b");
+  assert.equal(a.baseCommit,b.baseCommit);
+  assert.equal(f.git("merge-base",aSha,bSha),a.baseCommit);
+  assert.equal(f.git("merge-base",bSha,"dev"),bSha);
+  const reason=`线上是 ${aSha.slice(0,7)}（${a.executionId} 部署），本次提交 ${bSha.slice(0,7)} 不包含它；把 dev 合进本卡、重新交付后再部署`;
+  const expectBlocked=async (count:number)=>{
+    await assert.rejects(f.call(["部署",b.executionId]),{message:reason});
+    const book=new Ledger(b.dir), attempts=book.rows.filter(r=>r.type==="部署");
+    assert.equal(attempts.length,count);
+    for (const {sha,result,text} of attempts) assert.deepEqual([sha,result,text],[bSha,"失败",reason]);
+    assert.equal(book.last("部署开始"),undefined);
+    assert(!existsSync(join(b.dir,"deploy-steps")));
+  };
+  await expectBlocked(1);
+  assert.equal(new Ledger(a.dir).last("部署")?.result,"成功");
+
+  const cSha=await mergeDelivery(f,c,"c");
+  assert.equal(f.git("merge-base",aSha,cSha),aSha);
+  assert.equal((await f.call(["部署",c.executionId])).commit,cSha);
+  assert.equal((await f.call(["退回",c.executionId])).result,"已退回");
+  await expectBlocked(2); // C 退回后，仍需包含 A，而不是跳过线上核对。
+});
+
+test("线上版本 A3 · 唯一一次部署成功退回后，分叉提交可以部署",async t=>{
+  const f=onlineProject(t), a=await f.prepare(), b=await preparePeer(f,"B");
+  const aSha=await mergeDelivery(f,a,"a");
+  assert.equal((await f.call(["部署",a.executionId])).commit,aSha);
+  assert.equal((await f.call(["退回",a.executionId])).result,"已退回");
+  const bSha=await mergeDelivery(f,b,"b");
+  assert.equal(f.git("merge-base",aSha,bSha),a.baseCommit);
+  const result=await f.call(["部署",b.executionId]);
+  assert.equal(result.result,"已部署"); assert.equal(result.commit,bSha);
+});
+
 test("A1/A3 · 部署 cmd 和 check 收到复测证明，重复不部署，手工退回不传证明",async t=>{
   const f=project(t), x=await f.prepare();write(join(x.worktree,"src/app.txt"),"deployed version\n");const {commit}=await deliverAndSettle(x.dir);
   const r=await f.call(["部署",x.executionId]);assert.equal(r.commit,commit);assert.deepEqual(r.steps.map(x=>x.name),["cmd","check"]);
